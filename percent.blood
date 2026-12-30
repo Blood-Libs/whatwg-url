@@ -223,6 +223,97 @@ priv const HEX_UPPER: [u8; 16] = [
     '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
 ]
 
+// Compact 256-byte lookup tables for O(1) hex decoding and single-pass URL byte classification.
+priv const FLAG_CONTROLS: u8 = 0x01u8
+priv const FLAG_FRAGMENT: u8 = 0x02u8
+priv const FLAG_QUERY: u8 = 0x04u8
+priv const FLAG_SPECIAL_QUERY: u8 = 0x08u8
+priv const FLAG_PATH: u8 = 0x10u8
+priv const FLAG_USERINFO: u8 = 0x20u8
+priv const FLAG_FORBIDDEN_HOST: u8 = 0x40u8
+priv const FLAG_FORBIDDEN_DOMAIN: u8 = 0x80u8
+
+priv fn build_hex_decode_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0xFFu8; 256]
+    let d: u64 = 0u64
+    while d < 10u64 {
+        t[48u64 + d] = d.to_u8()
+        d += 1u64
+    }
+    let h: u64 = 0u64
+    while h < 6u64 {
+        t[65u64 + h] = (10u64 + h).to_u8()
+        t[97u64 + h] = (10u64 + h).to_u8()
+        h += 1u64
+    }
+    t
+}
+
+priv const HEX_DECODE_LUT: [u8; 256] = build_hex_decode_lut()
+
+priv fn build_url_byte_flags() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = i.to_u8()
+        let f: u8 = 0u8
+        if CONTROLS.should_percent_encode(b) {
+            f |= FLAG_CONTROLS
+        }
+        if FRAGMENT.should_percent_encode(b) {
+            f |= FLAG_FRAGMENT
+        }
+        if QUERY.should_percent_encode(b) {
+            f |= FLAG_QUERY
+        }
+        if SPECIAL_QUERY.should_percent_encode(b) {
+            f |= FLAG_SPECIAL_QUERY
+        }
+        if PATH.should_percent_encode(b) {
+            f |= FLAG_PATH
+        }
+        if USERINFO.should_percent_encode(b) {
+            f |= FLAG_USERINFO
+        }
+        let is_fh: bool = match b {
+            0x00u8 | 0x09u8 | 0x0Au8 | 0x0Du8 | ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|' => true
+            _ => false
+        }
+        if is_fh {
+            f |= FLAG_FORBIDDEN_HOST
+        }
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '%' || is_fh {
+            f |= FLAG_FORBIDDEN_DOMAIN
+        }
+        t[i] = f
+        i += 1u64
+    }
+    t
+}
+
+priv const URL_BYTE_FLAGS: [u8; 256] = build_url_byte_flags()
+
+priv fn build_form_keep_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let b: u8 = i.to_u8()
+        if !FORM_URLENCODED.should_percent_encode(b) {
+            t[i] = 1u8
+        }
+        i += 1u64
+    }
+    t
+}
+
+priv const FORM_KEEP_LUT: [u8; 256] = build_form_keep_lut()
+
+/// Fast internal hex nibble decoder (`0..=15` or `0xFF`).
+@inline
+priv fn hex_nibble(b: u8) -> u8 {
+    HEX_DECODE_LUT[b.to_u64()]
+}
+
 /// Appends `%XX` (uppercase hex) for byte `b` into `out`.
 @inline
 pub fn push_percent_encoded_byte(mut out: std.text.Builder, b: u8) {
@@ -241,32 +332,18 @@ pub fn percent_encode_byte(b: u8) -> str {
 }
 
 /// Percent-encodes raw bytes `input` using `set` and appends the ASCII result to `out`.
+@overflow(wrap)
 pub fn percent_encode_into(input: [u8], set: AsciiSet, mut out: std.text.Builder) {
     let n: u64 = input.len()
     let i: u64 = 0u64
-    let run_start: u64 = 0u64
     while i < n {
         let b: u8 = input[i]
         if set.should_percent_encode(b) {
-            if i > run_start {
-                // Every byte in `run_start..i` is strictly ASCII (< 128), so valid UTF-8.
-                let j: u64 = run_start
-                while j < i {
-                    out.push_byte(input[j])
-                    j += 1u64
-                }
-            }
             push_percent_encoded_byte(mut out, b)
-            run_start = i + 1u64
+        } else {
+            out.push_byte(b)
         }
         i += 1u64
-    }
-    if run_start < n {
-        let j: u64 = run_start
-        while j < n {
-            out.push_byte(input[j])
-            j += 1u64
-        }
     }
 }
 
@@ -277,7 +354,29 @@ pub fn percent_encode(input: [u8], set: AsciiSet) -> str {
     out.finish()
 }
 
+/// Fast single-pass percent-encoding of `input[from..to]` using a `URL_BYTE_FLAGS` bitmask.
+@overflow(wrap)
+priv fn encode_str_range_flag_into(input: str, bytes: [u8], from: u64, to: u64, flag: u8, mut out: std.text.Builder) {
+    let i: u64 = from
+    let run_start: u64 = from
+    while i < to {
+        let b: u8 = bytes[i]
+        if (URL_BYTE_FLAGS[b.to_u64()] & flag) != 0u8 {
+            if i > run_start {
+                out.push_str_range(input, run_start, i - run_start)
+            }
+            push_percent_encoded_byte(mut out, b)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < to {
+        out.push_str_range(input, run_start, to - run_start)
+    }
+}
+
 /// Percent-encodes UTF-8 string `input` using `set` and appends the ASCII result to `out`.
+@overflow(wrap)
 pub fn utf8_percent_encode_into(input: str, set: AsciiSet, mut out: std.text.Builder) {
     let bytes: [u8] = input
     let n: u64 = bytes.len()
@@ -309,38 +408,48 @@ pub fn utf8_percent_encode(input: str, set: AsciiSet) -> str {
 /// Decodes a single ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`) to `0..=15`, or `.None`.
 @inline
 pub fn hex_digit_value(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(b - 'a' + 10u8)
-    } else if b >= 'A' && b <= 'F' {
-        .Some(b - 'A' + 10u8)
-    } else {
-        .None
-    }
+    let v: u8 = HEX_DECODE_LUT[b.to_u64()]
+    if v < 16u8 { .Some(v) } else { .None }
 }
 
 /// Percent-decodes `input` bytes according to the WHATWG percent-decode algorithm.
 ///
 /// Only `%XX` where both `X` are ASCII hex digits is decoded; malformed `%` sequences
 /// are copied verbatim.
+@overflow(wrap)
 pub fn percent_decode(input: [u8]) -> Vec<u8> {
     let n: u64 = input.len()
+    let first: u64 = std.bytes.find_byte(input, 0u64, n, '%')
     let out: Vec<u8> = Vec.with_capacity<u8>(n)
-    let i: u64 = 0u64
+    if first == n {
+        if n > 0u64 {
+            out.push_bytes(input)
+        }
+        return out
+    }
+    if first > 0u64 {
+        out.push_bytes(input[0u64..first])
+    }
+    let i: u64 = first
+    let run_start: u64 = first
     while i < n {
-        let b: u8 = input[i]
-        if b == '%' && i + 2u64 < n {
-            if hex_digit_value(input[i + 1u64]) is .Some(hi) {
-                if hex_digit_value(input[i + 2u64]) is .Some(lo) {
-                    out.push((hi << 4u8) | lo)
-                    i += 3u64
-                    continue
+        if input[i] == '%' && i + 2u64 < n {
+            let hi: u8 = HEX_DECODE_LUT[input[i + 1u64].to_u64()]
+            let lo: u8 = HEX_DECODE_LUT[input[i + 2u64].to_u64()]
+            if (hi | lo) < 16u8 {
+                if i > run_start {
+                    out.push_bytes(input[run_start..i])
                 }
+                out.push((hi << 4u8) | lo)
+                i += 3u64
+                run_start = i
+                continue
             }
         }
-        out.push(b)
         i += 1u64
+    }
+    if run_start < n {
+        out.push_bytes(input[run_start..n])
     }
     out
 }
@@ -353,30 +462,43 @@ pub fn percent_decode_str(input: str) -> Vec<u8> {
 
 /// Percent-decodes `input` and validates the resulting bytes as UTF-8.
 pub fn percent_decode_utf8(input: [u8]) -> str fails { std.Malformed } {
+    let n: u64 = input.len()
+    if std.bytes.find_byte(input, 0u64, n, '%') == n {
+        return std.bytes.to_str(input)?
+    }
     let decoded: Vec<u8> = percent_decode(input)
-    let view_bytes: [u8] = decoded.view_of()
-    std.text.from_utf8_slice(view_bytes)?
+    decoded.into_str()?
 }
 
 /// Percent-decodes `input` and converts the resulting bytes to UTF-8 lossily (replacing invalid sequences with `U+FFFD`).
 pub fn percent_decode_utf8_lossy(input: [u8]) -> str {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return ""
+    }
+    if std.bytes.find_byte(input, 0u64, n, '%') == n {
+        return try {
+            std.bytes.to_str(input)?
+        } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(input)
+        }
+    }
     let decoded: Vec<u8> = percent_decode(input)
-    let out: std.text.Builder = std.text.Builder.with_capacity(decoded.len())
-    out.push_utf8_lossy(decoded.view_of())
-    out.finish()
+    decoded.into_str_lossy()
 }
 
 /// Serializes raw bytes using the WHATWG `application/x-www-form-urlencoded` byte serializer
 /// (`0x20` -> `+`, `* - . 0-9 A-Z _ a-z` verbatim, everything else `%XX`) into `out`.
+@overflow(wrap)
 pub fn form_urlencode_into(input: [u8], mut out: std.text.Builder) {
     let n: u64 = input.len()
     let i: u64 = 0u64
     while i < n {
         let b: u8 = input[i]
-        if b == ' ' {
-            out.push_byte('+')
-        } else if !FORM_URLENCODED.should_percent_encode(b) {
+        if FORM_KEEP_LUT[b.to_u64()] != 0u8 {
             out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
         } else {
             push_percent_encoded_byte(mut out, b)
         }
@@ -393,33 +515,77 @@ pub fn form_urlencode(input: str) -> str {
 }
 
 /// Decodes a single `application/x-www-form-urlencoded` component (`+` -> space, percent-decode, UTF-8 lossy).
+@overflow(wrap)
 pub fn form_urldecode_bytes(input: [u8]) -> str {
     let n: u64 = input.len()
+    if n == 0u64 {
+        return ""
+    }
+    let first: u64 = std.bytes.find_byte2(input, 0u64, n, '+', '%')
+    if first == n {
+        return try {
+            std.bytes.to_str_ascii(input)?
+        } catch {
+            std.Malformed { .. } => try {
+                std.bytes.to_str(input)?
+            } catch {
+                std.Malformed { .. } => std.text.from_utf8_lossy(input)
+            }
+        }
+    }
     let buf: Vec<u8> = Vec.with_capacity<u8>(n)
-    let i: u64 = 0u64
+    if first > 0u64 {
+        buf.push_bytes(input[0u64..first])
+    }
+    let i: u64 = first
+    let run_start: u64 = first
     while i < n {
         let b: u8 = input[i]
         if b == '+' {
+            if i > run_start {
+                buf.push_bytes(input[run_start..i])
+            }
             buf.push(' ')
             i += 1u64
+            run_start = i
         } else if b == '%' && i + 2u64 < n {
-            if hex_digit_value(input[i + 1u64]) is .Some(hi) {
-                if hex_digit_value(input[i + 2u64]) is .Some(lo) {
-                    buf.push((hi << 4u8) | lo)
-                    i += 3u64
-                    continue
+            let hi: u8 = HEX_DECODE_LUT[input[i + 1u64].to_u64()]
+            let lo: u8 = HEX_DECODE_LUT[input[i + 2u64].to_u64()]
+            if (hi | lo) < 16u8 {
+                if i > run_start {
+                    buf.push_bytes(input[run_start..i])
                 }
+                buf.push((hi << 4u8) | lo)
+                i += 3u64
+                run_start = i
+                continue
             }
-            buf.push(b)
             i += 1u64
         } else {
-            buf.push(b)
             i += 1u64
         }
     }
-    let out: std.text.Builder = std.text.Builder.with_capacity(buf.len())
-    out.push_utf8_lossy(buf.view_of())
-    out.finish()
+    if run_start < n {
+        buf.push_bytes(input[run_start..n])
+    }
+    buf.into_str_lossy()
+}
+
+/// Fast `application/x-www-form-urlencoded` component decoder when `src` is already valid UTF-8
+/// and `from..to` lies on ASCII delimiter boundaries (skips UTF-8 re-validation when clean).
+@inline
+@overflow(wrap)
+priv fn form_urldecode_str_range(src: str, bytes: [u8], from: u64, to: u64) -> str {
+    if from >= to {
+        return ""
+    }
+    let slice: [u8] = bytes[from..to]
+    let n: u64 = to - from
+    let first: u64 = std.bytes.find_byte2(slice, 0u64, n, '+', '%')
+    if first == n {
+        return src[from..to].clone()
+    }
+    form_urldecode_bytes(slice)
 }
 
 /// Decodes an `application/x-www-form-urlencoded` string component (`+` -> space, percent-decode, UTF-8 lossy).

@@ -1,0 +1,230 @@
+/// Performance fast-path parity and allocation-budget regression tests for `whatwg_url` v0.2.0.
+namespace whatwg_url
+
+priv fn assert_fast_matches_slow(url_str: str, tab_injected: str) fails { ParseError } {
+    let fast: Url = Url.parse(url_str)?
+    let slow: Url = Url.parse(tab_injected)?
+    assert fast == slow
+    assert fast.as_str() == slow.as_str()
+    assert fast.scheme() == slow.scheme()
+    assert fast.username() == slow.username()
+    assert fast.password() == slow.password()
+    assert fast.host_str() == slow.host_str()
+    assert fast.port() == slow.port()
+    assert fast.path() == slow.path()
+    assert fast.query() == slow.query()
+    assert fast.fragment() == slow.fragment()
+    assert fast.check_invariants()
+}
+
+test "fast_path_vs_slow_path_url_parity" {
+    // Injecting `\t` in authority forces the general Cursor slow path; output must match fast path bit-for-bit.
+    assert_fast_matches_slow(
+        "https://api.example.com/v1/users/profile?q=hello+world&page=2#sec",
+        "https://api\t.example.com/v1/users/profile?q=hello+world&page=2#sec"
+    )?
+    assert_fast_matches_slow(
+        "HTTPS://EDGE.Example.COM:443/api/v2/orders/../invoices/./2026/summary.json?a=1&b=2#top",
+        "HTTPS://EDGE\t.Example.COM:443/api/v2/orders/../invoices/./2026/summary.json?a=1&b=2#top"
+    )?
+    assert_fast_matches_slow(
+        "http://user1:pass%21@shop.sub.example.net:8443/a/b/c/../../d/./e/index.html?x=a b#f g",
+        "http://user1:pass%21@shop\t.sub.example.net:8443/a/b/c/../../d/./e/index.html?x=a b#f g"
+    )?
+    assert_fast_matches_slow(
+        "http://0300.168.0x01.10:8080/a/%2e%2e/b/%2e/c?k=v",
+        "http://0300\t.168.0x01.10:8080/a/%2e%2e/b/%2e/c?k=v"
+    )?
+    assert_fast_matches_slow(
+        "http://[::ffff:192.0.2.128]:8080/path/to/res?x=1#frag",
+        "http://[::ffff\t:192.0.2.128]:8080/path/to/res?x=1#frag"
+    )?
+    assert_fast_matches_slow(
+        "https://caf\u{00e9}.example:8080/a/../b?q=1#idna",
+        "https://caf\u{00e9}\t.example:8080/a/../b?q=1#idna"
+    )?
+    assert_fast_matches_slow(
+        "https://xn--caf-dma.example/a/b",
+        "https://xn--caf-dma\t.example/a/b"
+    )?
+    assert_fast_matches_slow(
+        "mailto:team-1@example.org?subject=Report%201",
+        "mai\tlto:team-1@example.org?subject=Report%201"
+    )?
+    assert_fast_matches_slow(
+        "data:text/plain;charset=utf-8,hello%20world ",
+        "da\tta:text/plain;charset=utf-8,hello%20world "
+    )?
+    // Edge case: userinfo containing `:` and non-digit password + spaces before `@`
+    assert_fast_matches_slow(
+        "http://user name:p@ss@example.com/ok",
+        "http://user name:p@ss@ex\tample.com/ok"
+    )?
+    // Edge case: dot segments with embedded tabs & percent-encoded dots
+    assert_fast_matches_slow(
+        "https://example.com/a/b/.\t./c/%2\te/d",
+        "https://ex\tample.com/a/b/.\t./c/%2\te/d"
+    )?
+    // Edge case: leading-zero port normalization and empty port
+    assert_fast_matches_slow(
+        "http://example.com:0080/x",
+        "http://ex\tample.com:0080/x"
+    )?
+    assert_fast_matches_slow(
+        "http://example.com:008080/x",
+        "http://ex\tample.com:008080/x"
+    )?
+    assert_fast_matches_slow(
+        "http://example.com:/x",
+        "http://ex\tample.com:/x"
+    )?
+}
+
+test "idna_stack_vs_heap_and_latin1_casefold_parity" {
+    // Verify Latin-1 fast-path mapping in `idna.blood` matches `std.text.fold_char` for every U+00C0..=U+00FF
+    let cp: u32 = 0xC0u32
+    while cp <= 0xFFu32 {
+        let fast_fold: u32 = if cp >= 0xDFu32 || cp == 0xD7u32 { cp } else { cp + 32u32 }
+        let .Some(ch) = std.text.Char.check(cp) else { assert false; return }
+        assert std.text.fold_char(ch) == fast_fold
+        cp += 1u32
+    }
+
+    // Long Unicode domain (> 64 bytes) exercises heap-backed UTS #46 path vs short (<= 64 bytes) stack path
+    let long_dom: str = "caf\u{00e9}.sub1.sub2.sub3.sub4.sub5.sub6.sub7.sub8.sub9.sub10.sub11.example.org"
+    assert long_dom.len() > 64u64
+    let long_ascii: str = domain_to_ascii(long_dom)?
+    assert long_ascii == "xn--caf-dma.sub1.sub2.sub3.sub4.sub5.sub6.sub7.sub8.sub9.sub10.sub11.example.org"
+    let long_url: Url = Url.parse("https://$long_dom/test")?
+    assert long_url.host_str() == .Some(long_ascii)
+    assert long_url.check_invariants()
+
+    // Long valid xn-- label (> 64 chars) exercises heap fallback in `validate_xn_label_only`
+    let long_uni_label: str = "Willst du die Bl\u{00fc}the des fr\u{00fc}hen, die Fr\u{00fc}chte des sp\u{00e4}teren Jahres"
+    let enc_long: str = punycode_encode(long_uni_label)?
+    assert enc_long.len() > 60u64
+    let xn_long_dom: str = "xn--bcher-kva.sub1.sub2.sub3.sub4.sub5.sub6.sub7.sub8.sub9.sub10.example"
+    assert xn_long_dom.len() > 64u64
+    assert domain_to_ascii(xn_long_dom)? == xn_long_dom
+}
+
+test "join_and_mutators_fast_path_parity" {
+    let base: Url = Url.parse("https://api.example.com/app/v2/section3/index.html?orig=1&lang=pt#old")?
+    assert base.join("../sibling/page.html?ref=nav&x=1")?.as_str()
+        == "https://api.example.com/app/v2/sibling/page.html?ref=nav&x=1"
+    assert base.join("./child/item.json?k=v+1&a=b")?.as_str()
+        == "https://api.example.com/app/v2/section3/child/item.json?k=v+1&a=b"
+    assert base.join("/absolute/path/reset?page=1#top")?.as_str()
+        == "https://api.example.com/absolute/path/reset?page=1#top"
+    assert base.join("//cdn.example.net/assets/app.js?v=42")?.as_str()
+        == "https://cdn.example.net/assets/app.js?v=42"
+    assert base.join("?only=query&a=hello+world")?.as_str()
+        == "https://api.example.com/app/v2/section3/index.html?only=query&a=hello+world"
+    assert base.join("#just-fragment")?.as_str()
+        == "https://api.example.com/app/v2/section3/index.html?orig=1&lang=pt#just-fragment"
+    assert base.join("https:same-scheme-rel/a")?.as_str()
+        == "https://api.example.com/app/v2/section3/same-scheme-rel/a"
+    assert base.join("https://other.example/x")?.as_str()
+        == "https://other.example/x"
+    assert base.join("")?.as_str()
+        == "https://api.example.com/app/v2/section3/index.html?orig=1&lang=pt"
+
+    // Mutators preserve offsets and invariants
+    let u: Url = Url.parse("https://api.example.com/a/b?k=1&m=2#frag")?
+    u.set_fragment(.None)
+    assert u.as_str() == "https://api.example.com/a/b?k=1&m=2"
+    assert u.check_invariants()
+    u.set_path("/bench/updated")
+    assert u.as_str() == "https://api.example.com/bench/updated?k=1&m=2"
+    assert u.query() == .Some("k=1&m=2")
+    assert u.check_invariants()
+    u.set_path("/x/../y?q#h")
+    assert u.as_str() == "https://api.example.com/y%3Fq%23h?k=1&m=2"
+    assert u.check_invariants()
+    u.set_query(.Some("z=3#hash"))
+    assert u.as_str() == "https://api.example.com/y%3Fq%23h?z=3%23hash"
+    assert u.check_invariants()
+    u.set_fragment(.Some("end part"))
+    assert u.as_str() == "https://api.example.com/y%3Fq%23h?z=3%23hash#end%20part"
+    assert u.check_invariants()
+    u.set_query(.None)
+    assert u.as_str() == "https://api.example.com/y%3Fq%23h#end%20part"
+    assert u.fragment() == .Some("end%20part")
+    assert u.check_invariants()
+}
+
+test "query_pairs_fast_urldecode_parity" {
+    let raw: str = "q=hello+world&clean=abc123&pct=caf%C3%A9&bad=%ZZ&empty=&lone"
+    let qp_str: QueryPairs = QueryPairs.parse(raw)
+    let raw_bytes: [u8] = raw
+    let qp_raw: QueryPairs = QueryPairs.parse_raw(raw_bytes)
+    assert qp_str == qp_raw
+    assert qp_str.get("q") == .Some("hello world")
+    assert qp_str.get("clean") == .Some("abc123")
+    assert qp_str.get("pct") == .Some("caf\u{00e9}")
+    assert qp_str.get("bad") == .Some("%ZZ")
+    assert qp_str.get("empty") == .Some("")
+    assert qp_str.get("lone") == .Some("")
+
+    // Invalid UTF-8 after percent-decoding must replace with U+FFFD
+    let lossy: str = form_urldecode("a%FFb")
+    assert lossy == "a\u{FFFD}b"
+}
+
+@budget(max_heap_allocs: 1)
+priv fn budget_parse_single_alloc(input: str) -> Url fails { ParseError } {
+    Url.parse(input)?
+}
+
+@budget(max_heap_allocs: 1)
+priv fn budget_join_single_alloc(base: Url, rel: str) -> Url fails { ParseError } {
+    base.join(rel)?
+}
+
+@budget(max_heap_allocs: 1)
+priv fn budget_set_path_single_alloc(mut u: Url, p: str) {
+    u.set_path(p)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_clean_form_urldecode_inline(b: [u8]) -> str {
+    form_urldecode_bytes(b)
+}
+
+test "perf_allocation_budgets" {
+    // 1. Canonical ASCII HTTPS URL: single allocation (output string only)
+    let u1: Url = budget_parse_single_alloc("https://api.example.com/v1/users/profile?q=hello+world&page=2#sec")?
+    assert u1.as_str() == "https://api.example.com/v1/users/profile?q=hello+world&page=2#sec"
+
+    // 2. Uppercase host + default port + dot segments: single allocation
+    let u2: Url = budget_parse_single_alloc("https://EDGE.Example.COM:443/api/v2/orders/../invoices/./summary.json")?
+    assert u2.as_str() == "https://edge.example.com/api/v2/invoices/summary.json"
+
+    // 3. IPv4 octal/hex host: single allocation (zero temp Vecs)
+    let u3: Url = budget_parse_single_alloc("http://0300.168.0x01.10:8080/v1/users/profile")?
+    assert u3.as_str() == "http://192.168.1.10:8080/v1/users/profile"
+
+    // 4. IPv6 embedded IPv4 host: single allocation
+    let u4: Url = budget_parse_single_alloc("http://[::ffff:192.0.2.128]:8080/v1/users/profile")?
+    assert u4.as_str() == "http://[::ffff:c000:280]:8080/v1/users/profile"
+
+    // 5. Unicode IDNA host (<= 64 bytes): single allocation (stack UTS #46 buffer)
+    let u5: Url = budget_parse_single_alloc("https://caf\u{00e9}.example:8080/v1/users/profile")?
+    assert u5.as_str() == "https://xn--caf-dma.example:8080/v1/users/profile"
+
+    // 6. Punycode `xn--` host (<= 64 bytes): single allocation (stack xn-- validator)
+    let u6: Url = budget_parse_single_alloc("https://xn--caf-dma.example/v1/users/profile")?
+    assert u6.as_str() == "https://xn--caf-dma.example/v1/users/profile"
+
+    // 7. Relative `join` (zero base clone + single pre-sized Builder): single allocation
+    let u7: Url = budget_join_single_alloc(u1, "../sibling/page.html?ref=nav&x=1")?
+    assert u7.as_str() == "https://api.example.com/v1/sibling/page.html?ref=nav&x=1"
+
+    // 8. `set_path` on special URL: single allocation
+    budget_set_path_single_alloc(mut u7, "/bench/updated")
+    assert u7.as_str() == "https://api.example.com/bench/updated?ref=nav&x=1"
+
+    // 9. Clean short ASCII form_urldecode: zero heap allocations (SSO inline)
+    let key_b: [u8] = "utm_campaign"
+    assert budget_clean_form_urldecode_inline(key_b) == "utm_campaign"
+}

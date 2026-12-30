@@ -246,30 +246,1278 @@ priv fn default_port_bytes(bytes: [u8]) -> Option<u16> {
     }
 }
 
-/// Entry point of the WHATWG basic URL parser.
-priv fn parse_url_with_optional_base(raw_input: str, base_opt: Option<Url>) -> Url fails { ParseError } {
-    let cur: Cursor = cursor_new_trim_c0_and_space(raw_input)
-    let p: Parser = parser_new(raw_input.len() + 16u64, .UrlParser)
+/// Fast single-pass path action LUT for `.SpecialNotFile` URLs:
+/// `0` = safe ASCII path byte, `1` = `/`, `2` = `\`, `3` = `?`/`#`, `4` = `\t`/`\n`/`\r`, `5` = percent-encode.
+priv fn build_path_special_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = i.to_u8()
+        if b == '/' {
+            t[i] = 1u8
+        } else if b == '\\' {
+            t[i] = 2u8
+        } else if b == '?' || b == '#' {
+            t[i] = 3u8
+        } else if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            t[i] = 4u8
+        } else if (URL_BYTE_FLAGS[i] & FLAG_PATH) != 0u8 {
+            t[i] = 5u8
+        }
+        i += 1u64
+    }
+    t
+}
 
-    if parser_parse_scheme(mut p, raw_input, cur) is .Some(remaining) {
-        return parser_parse_with_scheme(move p, raw_input, remaining, base_opt)?
+priv const PATH_SPECIAL_LUT: [u8; 256] = build_path_special_lut()
+
+@derive(Copy, Eq)
+priv enum FastScheme {
+    Http
+    Https
+    Ws
+    Wss
+    Ftp
+    File
+    NotSpecial
+}
+
+@inline
+@overflow(wrap)
+priv fn classify_fast_scheme(bytes: [u8], start: u64, end: u64) -> FastScheme {
+    let n: u64 = end - start
+    if n == 5u64 {
+        if (bytes[start] | 32u8) == 'h'
+            && (bytes[start + 1u64] | 32u8) == 't'
+            && (bytes[start + 2u64] | 32u8) == 't'
+            && (bytes[start + 3u64] | 32u8) == 'p'
+            && (bytes[start + 4u64] | 32u8) == 's'
+        {
+            return .Https
+        }
+        return .NotSpecial
+    }
+    if n == 4u64 {
+        let c0: u8 = bytes[start] | 32u8
+        if c0 == 'h'
+            && (bytes[start + 1u64] | 32u8) == 't'
+            && (bytes[start + 2u64] | 32u8) == 't'
+            && (bytes[start + 3u64] | 32u8) == 'p'
+        {
+            return .Http
+        }
+        if c0 == 'f'
+            && (bytes[start + 1u64] | 32u8) == 'i'
+            && (bytes[start + 2u64] | 32u8) == 'l'
+            && (bytes[start + 3u64] | 32u8) == 'e'
+        {
+            return .File
+        }
+        return .NotSpecial
+    }
+    if n == 2u64 {
+        if (bytes[start] | 32u8) == 'w' && (bytes[start + 1u64] | 32u8) == 's' {
+            return .Ws
+        }
+        return .NotSpecial
+    }
+    if n == 3u64 {
+        let c0: u8 = bytes[start] | 32u8
+        if c0 == 'w' && (bytes[start + 1u64] | 32u8) == 's' && (bytes[start + 2u64] | 32u8) == 's' {
+            return .Wss
+        }
+        if c0 == 'f' && (bytes[start + 1u64] | 32u8) == 't' && (bytes[start + 2u64] | 32u8) == 'p' {
+            return .Ftp
+        }
+    }
+    .NotSpecial
+}
+
+@inline
+priv fn fast_scheme_default_port(fs: FastScheme) -> u16 {
+    match fs {
+        .Http | .Ws => 80u16
+        .Https | .Wss => 443u16
+        .Ftp => 21u16
+        _ => 0u16
+    }
+}
+
+@inline
+priv fn push_fast_scheme_colon_slashes(fs: FastScheme, mut out: std.text.Builder) -> u32 {
+    match fs {
+        .Https => { out.push_str("https://"); 5u32 }
+        .Http => { out.push_str("http://"); 4u32 }
+        .Ws => { out.push_str("ws://"); 2u32 }
+        .Wss => { out.push_str("wss://"); 3u32 }
+        .Ftp => { out.push_str("ftp://"); 3u32 }
+        _ => 0u32
+    }
+}
+
+/// Pops the previous path segment on `..` for `.SpecialNotFile` URLs.
+@inline
+@overflow(wrap)
+priv fn pop_dotdot_special(mut out: std.text.Builder, path_start: u64) {
+    let len: u64 = out.len()
+    if len > path_start + 1u64 {
+        let ob: [u8] = out.view_of()
+        let scan: u64 = if ob[len - 1u64] == '/' { len - 1u64 } else { len }
+        while scan > path_start && ob[scan - 1u64] != '/' {
+            scan -= 1u64
+        }
+        if scan > path_start {
+            out.truncate(scan)
+        } else {
+            out.truncate(path_start + 1u64)
+        }
+    }
+}
+
+/// Single-pass LUT-driven path parser for `.SpecialNotFile` (`http`/`https`/`ws`/`wss`/`ftp`).
+/// Copies multi-segment clean ASCII runs in one `push_str_range` memcpy while maintaining
+/// 100% WHATWG parity for `.`/`..`, `%2e`/`%2E`, `\`, `\t\n\r`, and `PATH` percent-encoding.
+@overflow(wrap)
+priv fn parse_path_special_fast(
+    mut out: std.text.Builder,
+    path_start: u64,
+    is_url_parser: bool,
+    src: str,
+    bytes: [u8],
+    start: u64,
+    end: u64
+) -> u64 {
+    let pos: u64 = start
+    let run_start: u64 = start
+    let seg_in_start: u64 = start
+    let seg_out_start: u64 = out.len()
+    let seg_dirty: bool = false
+
+    while pos < end {
+        let b: u8 = bytes[pos]
+        let act: u8 = PATH_SPECIAL_LUT[b.to_u64()]
+        if act == 0u8 {
+            pos += 1u64
+            continue
+        }
+        if act == 1u8 {
+            // Normal `/` separator
+            if !seg_dirty {
+                let slen: u64 = pos - seg_in_start
+                if slen > 0u64 && slen <= 6u64 {
+                    let fb: u8 = bytes[seg_in_start]
+                    if fb == '.' || fb == '%' {
+                        let seg: [u8] = bytes[seg_in_start..pos]
+                        if is_double_dot_segment(seg) {
+                            if seg_in_start > run_start {
+                                out.push_str_range(src, run_start, seg_in_start - run_start)
+                            }
+                            pop_dotdot_special(mut out, path_start)
+                            pos += 1u64
+                            run_start = pos
+                            seg_in_start = pos
+                            continue
+                        }
+                        if is_single_dot_segment(seg) {
+                            if seg_in_start > run_start {
+                                out.push_str_range(src, run_start, seg_in_start - run_start)
+                            }
+                            pos += 1u64
+                            run_start = pos
+                            seg_in_start = pos
+                            continue
+                        }
+                    }
+                }
+                // Clean segment: keep extending the single memcpy run across `/`!
+                pos += 1u64
+                seg_in_start = pos
+                continue
+            }
+            // Dirty segment ending at `/`
+            if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            let out_len: u64 = out.len()
+            let seg_len: u64 = out_len - seg_out_start
+            let handled_dot: bool = false
+            if seg_len > 0u64 && seg_len <= 6u64 {
+                let ob: [u8] = out.view_of()
+                let fb: u8 = ob[seg_out_start]
+                if fb == '.' || fb == '%' {
+                    let seg: [u8] = ob[seg_out_start..out_len]
+                    if is_double_dot_segment(seg) {
+                        out.truncate(seg_out_start)
+                        pop_dotdot_special(mut out, path_start)
+                        handled_dot = true
+                    } else if is_single_dot_segment(seg) {
+                        out.truncate(seg_out_start)
+                        handled_dot = true
+                    }
+                }
+            }
+            if !handled_dot {
+                out.push_byte('/')
+            }
+            pos += 1u64
+            run_start = pos
+            seg_in_start = pos
+            seg_dirty = false
+            continue
+        }
+        if act == 2u8 {
+            // Backslash `\` separator in special URL -> normalize to `/`
+            if !seg_dirty {
+                if seg_in_start > run_start {
+                    out.push_str_range(src, run_start, seg_in_start - run_start)
+                }
+                seg_out_start = out.len()
+                if pos > seg_in_start {
+                    out.push_str_range(src, seg_in_start, pos - seg_in_start)
+                }
+            } else if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            let out_len: u64 = out.len()
+            let seg_len: u64 = out_len - seg_out_start
+            let handled_dot: bool = false
+            if seg_len > 0u64 && seg_len <= 6u64 {
+                let ob: [u8] = out.view_of()
+                let fb: u8 = ob[seg_out_start]
+                if fb == '.' || fb == '%' {
+                    let seg: [u8] = ob[seg_out_start..out_len]
+                    if is_double_dot_segment(seg) {
+                        out.truncate(seg_out_start)
+                        pop_dotdot_special(mut out, path_start)
+                        handled_dot = true
+                    } else if is_single_dot_segment(seg) {
+                        out.truncate(seg_out_start)
+                        handled_dot = true
+                    }
+                }
+            }
+            if !handled_dot {
+                out.push_byte('/')
+            }
+            pos += 1u64
+            run_start = pos
+            seg_in_start = pos
+            seg_dirty = false
+            continue
+        }
+        if act == 3u8 && is_url_parser {
+            // `?` or `#` terminates path in UrlParser mode
+            break
+        }
+        if act == 4u8 {
+            // `\t`, `\n`, `\r` ignored
+            if !seg_dirty {
+                if seg_in_start > run_start {
+                    out.push_str_range(src, run_start, seg_in_start - run_start)
+                }
+                seg_out_start = out.len()
+                if pos > seg_in_start {
+                    out.push_str_range(src, seg_in_start, pos - seg_in_start)
+                }
+                seg_dirty = true
+            } else if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            pos += 1u64
+            run_start = pos
+            continue
+        }
+        // `act == 5` (or `?`/`#` in Setter mode): percent-encode byte
+        if !seg_dirty {
+            if seg_in_start > run_start {
+                out.push_str_range(src, run_start, seg_in_start - run_start)
+            }
+            seg_out_start = out.len()
+            if pos > seg_in_start {
+                out.push_str_range(src, seg_in_start, pos - seg_in_start)
+            }
+            seg_dirty = true
+        } else if pos > run_start {
+            out.push_str_range(src, run_start, pos - run_start)
+        }
+        push_percent_encoded_byte(mut out, b)
+        pos += 1u64
+        run_start = pos
     }
 
-    // No-scheme state
-    let .Some(base_url) = base_opt else {
+    // Final segment at end of path (`?`, `#`, or EOF)
+    if !seg_dirty {
+        let slen: u64 = pos - seg_in_start
+        if slen > 0u64 && slen <= 6u64 {
+            let fb: u8 = bytes[seg_in_start]
+            if fb == '.' || fb == '%' {
+                let seg: [u8] = bytes[seg_in_start..pos]
+                if is_double_dot_segment(seg) {
+                    if seg_in_start > run_start {
+                        out.push_str_range(src, run_start, seg_in_start - run_start)
+                    }
+                    pop_dotdot_special(mut out, path_start)
+                    return pos
+                }
+                if is_single_dot_segment(seg) {
+                    if seg_in_start > run_start {
+                        out.push_str_range(src, run_start, seg_in_start - run_start)
+                    }
+                    return pos
+                }
+            }
+        }
+        if pos > run_start {
+            out.push_str_range(src, run_start, pos - run_start)
+        }
+    } else {
+        if pos > run_start {
+            out.push_str_range(src, run_start, pos - run_start)
+        }
+        let out_len: u64 = out.len()
+        let seg_len: u64 = out_len - seg_out_start
+        if seg_len > 0u64 && seg_len <= 6u64 {
+            let ob: [u8] = out.view_of()
+            let fb: u8 = ob[seg_out_start]
+            if fb == '.' || fb == '%' {
+                let seg: [u8] = ob[seg_out_start..out_len]
+                if is_double_dot_segment(seg) {
+                    out.truncate(seg_out_start)
+                    pop_dotdot_special(mut out, path_start)
+                } else if is_single_dot_segment(seg) {
+                    out.truncate(seg_out_start)
+                }
+            }
+        }
+    }
+    pos
+}
+
+/// Single-pass LUT-driven query parser into `out`. Returns `.Some(after_hash_pos)` if `#` seen in UrlParser mode.
+@overflow(wrap)
+priv fn parse_query_fast(
+    mut out: std.text.Builder,
+    is_special: bool,
+    is_url_parser: bool,
+    src: str,
+    bytes: [u8],
+    start: u64,
+    end: u64
+) -> Option<u64> {
+    let flag: u8 = if is_special { FLAG_SPECIAL_QUERY } else { FLAG_QUERY }
+    let pos: u64 = start
+    let run_start: u64 = start
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if (URL_BYTE_FLAGS[b.to_u64()] & flag) != 0u8 {
+            if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            if b == '#' && is_url_parser {
+                return .Some(pos + 1u64)
+            }
+            if b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+                push_percent_encoded_byte(mut out, b)
+            }
+            pos += 1u64
+            run_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if run_start < end {
+        out.push_str_range(src, run_start, end - run_start)
+    }
+    .None
+}
+
+/// Single-pass LUT-driven fragment parser into `out`.
+@overflow(wrap)
+priv fn parse_fragment_fast(
+    mut out: std.text.Builder,
+    src: str,
+    bytes: [u8],
+    start: u64,
+    end: u64
+) {
+    let pos: u64 = start
+    let run_start: u64 = start
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if (URL_BYTE_FLAGS[b.to_u64()] & FLAG_FRAGMENT) != 0u8 {
+            if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            if b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+                push_percent_encoded_byte(mut out, b)
+            }
+            pos += 1u64
+            run_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if run_start < end {
+        out.push_str_range(src, run_start, end - run_start)
+    }
+}
+
+/// Parses optional `?query` and `#fragment` from `bytes[start..end]` directly into `out`.
+@overflow(wrap)
+priv fn parse_query_and_fragment_fast(
+    mut out: std.text.Builder,
+    is_special: bool,
+    src: str,
+    bytes: [u8],
+    start: u64,
+    end: u64
+) -> (Option<u32>, Option<u32>) fails { ParseError } {
+    let pos: u64 = start
+    while pos < end && is_tab_or_newline(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= end {
+        return (.None, .None)
+    }
+    let b0: u8 = bytes[pos]
+    let query_start: Option<u32> = .None
+    if b0 == '?' {
+        query_start = .Some(to_u32_offset(out.len())?)
+        out.push_byte('?')
+        match parse_query_fast(mut out, is_special, true, src, bytes, pos + 1u64, end) {
+            .Some(after_hash) => {
+                pos = after_hash
+            }
+            .None => return (query_start, .None)
+        }
+    } else if b0 == '#' {
+        pos += 1u64
+    } else {
+        return (.None, .None)
+    }
+    let fragment_start: u32 = to_u32_offset(out.len())?
+    out.push_byte('#')
+    parse_fragment_fast(mut out, src, bytes, pos, end)
+    (query_start, .Some(fragment_start))
+}
+
+/// Fast single-pass authority + host + port + path + query + fragment for `.SpecialNotFile`.
+/// Returns `.None` if `\t`/`\n`/`\r` is found in the authority section (caller falls back to general parser).
+@overflow(wrap)
+priv fn parse_special_after_slashes_fast(
+    fs: FastScheme,
+    src: str,
+    bytes: [u8],
+    after_slashes: u64,
+    end: u64
+) -> Option<Url> fails { ParseError } {
+    // Scan authority boundaries: stop at `/`, `\`, `?`, `#`, or `end`.
+    let auth_end: u64 = after_slashes
+    let last_at: u64 = end
+    while auth_end < end {
+        let b: u8 = bytes[auth_end]
+        if b == '/' || b == '\\' || b == '?' || b == '#' {
+            break
+        }
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            return .None
+        }
+        if b == '@' {
+            last_at = auth_end
+        }
+        auth_end += 1u64
+    }
+
+    let out: std.text.Builder = std.text.Builder.with_capacity((end - after_slashes) + 16u64)
+    let scheme_end: u32 = push_fast_scheme_colon_slashes(fs, mut out)
+
+    let username_end: u32 = to_u32_offset(out.len())?
+    let host_in_start: u64 = after_slashes
+    if last_at < end {
+        if last_at + 1u64 >= auth_end {
+            fail ParseError.EmptyHost
+        }
+        host_in_start = last_at + 1u64
+        if last_at > after_slashes {
+            let colon_pos: u64 = std.bytes.find_byte(bytes, after_slashes, last_at, ':')
+            if colon_pos < last_at {
+                encode_str_range_flag_into(src, bytes, after_slashes, colon_pos, FLAG_USERINFO, mut out)
+                username_end = to_u32_offset(out.len())?
+                let has_pw: bool = colon_pos + 1u64 < last_at
+                if has_pw {
+                    out.push_byte(':')
+                    encode_str_range_flag_into(src, bytes, colon_pos + 1u64, last_at, FLAG_USERINFO, mut out)
+                }
+                if colon_pos > after_slashes || has_pw {
+                    out.push_byte('@')
+                }
+            } else {
+                encode_str_range_flag_into(src, bytes, after_slashes, last_at, FLAG_USERINFO, mut out)
+                username_end = to_u32_offset(out.len())?
+                out.push_byte('@')
+            }
+        }
+    }
+
+    // Split host and optional `:port` inside `host_in_start..auth_end`
+    let host_in_end: u64 = auth_end
+    if host_in_start < auth_end {
+        if bytes[host_in_start] == '[' {
+            let close_b: u64 = std.bytes.find_byte(bytes, host_in_start + 1u64, auth_end, ']')
+            if close_b < auth_end {
+                let after_b: u64 = close_b + 1u64
+                if after_b < auth_end && bytes[after_b] == ':' {
+                    host_in_end = after_b
+                }
+            }
+        } else {
+            let cpos: u64 = std.bytes.find_byte(bytes, host_in_start, auth_end, ':')
+            if cpos < auth_end {
+                host_in_end = cpos
+            }
+        }
+    }
+
+    let host_start: u32 = to_u32_offset(out.len())?
+    let host: HostInternal = parse_special_host_into(src, bytes, host_in_start, host_in_end, mut out)?
+    let host_end: u32 = to_u32_offset(out.len())?
+
+    // Optional `:port`
+    let port: Option<u16> = .None
+    if host_in_end < auth_end {
+        let ppos: u64 = host_in_end + 1u64
+        if ppos < auth_end {
+            let pval: u64 = 0u64
+            while ppos < auth_end {
+                let d: u8 = bytes[ppos]
+                if d < '0' || d > '9' {
+                    fail ParseError.InvalidPort
+                }
+                pval = pval * 10u64 + (d - '0').to_u64()
+                if pval > 65535u64 {
+                    fail ParseError.InvalidPort
+                }
+                ppos += 1u64
+            }
+            let p16: u16 = pval.to_u16()
+            if p16 != fast_scheme_default_port(fs) {
+                port = .Some(p16)
+                out.push_byte(':')
+                out.push_u64(pval)
+            }
+        }
+    }
+
+    // Path
+    let path_start_u64: u64 = out.len()
+    let path_start: u32 = to_u32_offset(path_start_u64)?
+    out.push_byte('/')
+    let path_in_start: u64 = if auth_end < end && (bytes[auth_end] == '/' || bytes[auth_end] == '\\') {
+        auth_end + 1u64
+    } else {
+        auth_end
+    }
+    let after_path: u64 = parse_path_special_fast(mut out, path_start_u64, true, src, bytes, path_in_start, end)
+    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+        parse_query_and_fragment_fast(mut out, true, src, bytes, after_path, end)?
+
+    .Some(Url {
+        serialization: out.finish()
+        scheme_end
+        username_end
+        host_start
+        host_end
+        host
+        port
+        path_start
+        query_start
+        fragment_start
+    })
+}
+
+/// Fast single-pass opaque-path URL parser (e.g. `mailto:...`, `data:...`, `urn:...`).
+@overflow(wrap)
+priv fn parse_opaque_path_fast(
+    mut out: std.text.Builder,
+    is_url_parser: bool,
+    src: str,
+    bytes: [u8],
+    start: u64,
+    end: u64
+) -> u64 {
+    let pos: u64 = start
+    let run_start: u64 = start
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if is_url_parser && (b == '?' || b == '#') {
+            if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            return pos
+        }
+        if b == ' ' && is_url_parser {
+            // Check if next non-ignored byte is `?` or `#`
+            let look: u64 = pos + 1u64
+            while look < end && is_tab_or_newline(bytes[look]) {
+                look += 1u64
+            }
+            if look < end && (bytes[look] == '?' || bytes[look] == '#') {
+                if pos > run_start {
+                    out.push_str_range(src, run_start, pos - run_start)
+                }
+                out.push_str("%20")
+                pos += 1u64
+                run_start = pos
+                continue
+            }
+        }
+        if (URL_BYTE_FLAGS[b.to_u64()] & FLAG_CONTROLS) != 0u8 {
+            if pos > run_start {
+                out.push_str_range(src, run_start, pos - run_start)
+            }
+            if b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+                push_percent_encoded_byte(mut out, b)
+            }
+            pos += 1u64
+            run_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if run_start < end {
+        out.push_str_range(src, run_start, end - run_start)
+    }
+    end
+}
+
+/// Fast scheme scanner on raw `bytes[start..end]` without allocating.
+/// Returns:
+/// - `> end`: encountered `\t`/`\n`/`\r` inside candidate scheme (fall back to slow Cursor parser)
+/// - `end`: no scheme found
+/// - `< end`: index of `:` terminating a valid scheme in `bytes[start..colon]`
+@inline
+@overflow(wrap)
+priv fn scan_scheme_fast(bytes: [u8], start: u64, end: u64) -> u64 {
+    if start >= end || !is_ascii_alpha(bytes[start]) {
+        return end
+    }
+    let i: u64 = start + 1u64
+    while i < end {
+        let b: u8 = bytes[i]
+        if b == ':' {
+            return i
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            i += 1u64
+        } else if is_tab_or_newline(b) {
+            return end + 1u64
+        } else {
+            return end
+        }
+    }
+    end
+}
+
+/// Whole-URL single-pass canonical fast path for `.SpecialNotFile` (`http`/`https`/`ws`/`wss`/`ftp`).
+/// Validates scheme + `://` + lowercase ASCII non-IPv4 domain + optional non-default `:port` + `/path`
+/// + `?query` + `#fragment` in ONE zero-allocation scan.
+/// - If 100% canonical: clones `raw_input[start..end]` in a single memcpy (zero `Builder` pushes!).
+/// - If authority is canonical but path/query/fragment needs normalization: copies `raw_input[start..path_s]`
+///   once and runs `parse_path_special_fast` + `parse_query_and_fragment_fast` without re-scanning the host!
+/// - Returns `.None` if authority needs normalization (uppercase host, default port, `@`, IPv4/IPv6, IDNA, etc.).
+@overflow(wrap)
+priv fn try_parse_canonical_special_url(
+    raw_input: str,
+    bytes: [u8],
+    fs: FastScheme,
+    start: u64,
+    colon: u64,
+    end: u64
+) -> Option<Url> fails { ParseError } {
+    // Must have lowercase scheme + exact `://` + non-slash after `//`
+    if colon + 3u64 >= end || bytes[colon + 1u64] != '/' || bytes[colon + 2u64] != '/' {
+        return .None
+    }
+    let host_s: u64 = colon + 3u64
+    let first_h: u8 = bytes[host_s]
+    if first_h == '/' || first_h == '\\' || first_h == '[' || first_h == '@' {
+        return .None
+    }
+    // Check scheme has no uppercase letters
+    let si: u64 = start
+    while si < colon {
+        let sc: u8 = bytes[si]
+        if sc >= 'A' && sc <= 'Z' {
+            return .None
+        }
+        si += 1u64
+    }
+
+    // Single pass over host (+ optional `:port`) up to `/`, `\`, `?`, `#`, or `end`
+    let pos: u64 = host_s
+    let host_e: u64 = host_s
+    let label_start: u64 = host_s
+    let saw_colon: bool = false
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            break
+        }
+        if b == ':' {
+            host_e = pos
+            saw_colon = true
+            break
+        }
+        if b == '@' || b == '%' || b >= 0x80u8 || (b >= 'A' && b <= 'Z') {
+            return .None
+        }
+        if b == '.' {
+            label_start = pos + 1u64
+        } else {
+            if (URL_BYTE_FLAGS[b.to_u64()] & FLAG_FORBIDDEN_DOMAIN) != 0u8 {
+                return .None
+            }
+            if pos - label_start == 3u64
+                && b == '-'
+                && bytes[label_start + 2u64] == '-'
+                && bytes[label_start] == 'x'
+                && bytes[label_start + 1u64] == 'n'
+            {
+                return .None
+            }
+        }
+        pos += 1u64
+    }
+    if !saw_colon {
+        host_e = pos
+    }
+    if host_e == host_s {
+        return .None
+    }
+    // If host ends in a number (IPv4) or authority had `@` after `:`, fall back to `parse_special_after_slashes_fast`
+    if ends_in_a_number_bytes(bytes[host_s..host_e]) {
+        return .None
+    }
+
+    // Optional `:port` scan
+    let port: Option<u16> = .None
+    let auth_end: u64 = pos
+    if saw_colon {
+        let ppos: u64 = pos + 1u64
+        let pstart: u64 = ppos
+        let pval: u64 = 0u64
+        while ppos < end {
+            let d: u8 = bytes[ppos]
+            if d == '/' || d == '?' || d == '#' || d == '\\' {
+                break
+            }
+            if d < '0' || d > '9' {
+                return .None
+            }
+            pval = pval * 10u64 + (d - '0').to_u64()
+            if pval > 65535u64 {
+                return .None
+            }
+            ppos += 1u64
+        }
+        auth_end = ppos
+        let plen: u64 = ppos - pstart
+        if plen == 0u64 || (plen > 1u64 && bytes[pstart] == '0') {
+            return .None
+        }
+        let p16: u16 = pval.to_u16()
+        if p16 == fast_scheme_default_port(fs) {
+            return .None
+        }
+        port = .Some(p16)
+    }
+
+    let scheme_end: u32 = to_u32_offset(colon - start)?
+    let host_start_rel: u32 = to_u32_offset(host_s - start)?
+    let host_end_rel: u32 = to_u32_offset(host_e - start)?
+    let path_start_rel: u32 = to_u32_offset(auth_end - start)?
+
+    // Check if path + query + fragment are ALSO 100% canonical!
+    let canonical: bool = auth_end < end && bytes[auth_end] == '/'
+    let q_start: Option<u32> = .None
+    let f_start: Option<u32> = .None
+    if canonical {
+        let p: u64 = auth_end + 1u64
+        let seg_start: u64 = p
+        while p < end {
+            let b: u8 = bytes[p]
+            let act: u8 = PATH_SPECIAL_LUT[b.to_u64()]
+            if act == 0u8 {
+                p += 1u64
+                continue
+            }
+            if act == 1u8 {
+                let slen: u64 = p - seg_start
+                if slen > 0u64 && slen <= 6u64 {
+                    let fb: u8 = bytes[seg_start]
+                    if (fb == '.' || fb == '%')
+                        && (is_double_dot_segment(bytes[seg_start..p]) || is_single_dot_segment(bytes[seg_start..p]))
+                    {
+                        canonical = false
+                        break
+                    }
+                }
+                p += 1u64
+                seg_start = p
+                continue
+            }
+            if act == 3u8 {
+                // `?` or `#`
+                let slen: u64 = p - seg_start
+                if slen > 0u64 && slen <= 6u64 {
+                    let fb: u8 = bytes[seg_start]
+                    if (fb == '.' || fb == '%')
+                        && (is_double_dot_segment(bytes[seg_start..p]) || is_single_dot_segment(bytes[seg_start..p]))
+                    {
+                        canonical = false
+                    }
+                }
+                break
+            }
+            canonical = false
+            break
+        }
+        if canonical && p == end {
+            let slen: u64 = p - seg_start
+            if slen > 0u64 && slen <= 6u64 {
+                let fb: u8 = bytes[seg_start]
+                if (fb == '.' || fb == '%')
+                    && (is_double_dot_segment(bytes[seg_start..p]) || is_single_dot_segment(bytes[seg_start..p]))
+                {
+                    canonical = false
+                }
+            }
+        }
+        if canonical && p < end && bytes[p] == '?' {
+            q_start = .Some(to_u32_offset(p - start)?)
+            p += 1u64
+            while p < end {
+                let b: u8 = bytes[p]
+                if (URL_BYTE_FLAGS[b.to_u64()] & FLAG_SPECIAL_QUERY) != 0u8 {
+                    if b == '#' {
+                        break
+                    }
+                    canonical = false
+                    break
+                }
+                p += 1u64
+            }
+        }
+        if canonical && p < end && bytes[p] == '#' {
+            f_start = .Some(to_u32_offset(p - start)?)
+            p += 1u64
+            while p < end {
+                if (URL_BYTE_FLAGS[bytes[p].to_u64()] & FLAG_FRAGMENT) != 0u8 {
+                    canonical = false
+                    break
+                }
+                p += 1u64
+            }
+        }
+        if canonical {
+            let ser: str = if start == 0u64 && end == bytes.len() {
+                raw_input.clone()
+            } else {
+                let out: std.text.Builder = std.text.Builder.with_capacity(end - start)
+                out.push_str_range(raw_input, start, end - start)
+                out.finish()
+            }
+            return .Some(Url {
+                serialization: move ser
+                scheme_end
+                username_end: host_start_rel
+                host_start: host_start_rel
+                host_end: host_end_rel
+                host: .Domain
+                port
+                path_start: path_start_rel
+                query_start: q_start
+                fragment_start: f_start
+            })
+        }
+    }
+
+    // Authority is already verified canonical! Copy `raw_input[start..auth_end]` once and normalize only path/query/fragment!
+    let out: std.text.Builder = std.text.Builder.with_capacity((end - start) + 16u64)
+    out.push_str_range(raw_input, start, auth_end - start)
+    let path_start_u64: u64 = out.len()
+    out.push_byte('/')
+    let path_in_start: u64 = if auth_end < end && (bytes[auth_end] == '/' || bytes[auth_end] == '\\') {
+        auth_end + 1u64
+    } else {
+        auth_end
+    }
+    let after_path: u64 = parse_path_special_fast(mut out, path_start_u64, true, raw_input, bytes, path_in_start, end)
+    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+        parse_query_and_fragment_fast(mut out, true, raw_input, bytes, after_path, end)?
+    .Some(Url {
+        serialization: out.finish()
+        scheme_end
+        username_end: host_start_rel
+        host_start: host_start_rel
+        host_end: host_end_rel
+        host: .Domain
+        port
+        path_start: path_start_rel
+        query_start
+        fragment_start
+    })
+}
+
+/// Entry point of `Url.parse(raw_input)` (no base URL).
+@overflow(wrap)
+priv fn parse_url_no_base(raw_input: str) -> Url fails { ParseError } {
+    let bytes: [u8] = raw_input
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && is_c0_or_space(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_c0_or_space(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    let colon: u64 = scan_scheme_fast(bytes, start, end)
+    if colon < end {
+        let fs: FastScheme = classify_fast_scheme(bytes, start, colon)
+        match fs {
+            .Http | .Https | .Ws | .Wss | .Ftp => {
+                if try_parse_canonical_special_url(raw_input, bytes, fs, start, colon, end)? is .Some(u) {
+                    return u
+                }
+                let p: u64 = colon + 1u64
+                let hit_tab: bool = false
+                while p < end {
+                    let b: u8 = bytes[p]
+                    if b == '/' || b == '\\' {
+                        p += 1u64
+                    } else if is_tab_or_newline(b) {
+                        hit_tab = true
+                        break
+                    } else {
+                        break
+                    }
+                }
+                if !hit_tab {
+                    if parse_special_after_slashes_fast(fs, raw_input, bytes, p, end)? is .Some(u) {
+                        return u
+                    }
+                }
+            }
+            .NotSpecial => {
+                let p: u64 = colon + 1u64
+                if p < end && bytes[p] != '/' && !is_tab_or_newline(bytes[p]) {
+                    // Fast opaque-path non-special URL (`mailto:`, `data:`, `urn:`, etc.)
+                    let out: std.text.Builder = std.text.Builder.with_capacity((end - start) + 16u64)
+                    let si: u64 = start
+                    while si < colon {
+                        let c: u8 = bytes[si]
+                        if c >= 'A' && c <= 'Z' {
+                            out.push_byte((c + 32u8) & 0x7Fu8)
+                        } else if c < 128u8 {
+                            out.push_byte(c)
+                        }
+                        si += 1u64
+                    }
+                    let scheme_end: u32 = to_u32_offset(out.len())?
+                    out.push_byte(':')
+                    let path_start: u32 = to_u32_offset(out.len())?
+                    let after_path: u64 = parse_opaque_path_fast(mut out, true, raw_input, bytes, p, end)
+                    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                        parse_query_and_fragment_fast(mut out, false, raw_input, bytes, after_path, end)?
+                    return Url {
+                        serialization: out.finish()
+                        scheme_end
+                        username_end: path_start
+                        host_start: path_start
+                        host_end: path_start
+                        host: .None
+                        port: .None
+                        path_start
+                        query_start
+                        fragment_start
+                    }
+                }
+            }
+            .File => {}
+        }
+    } else if colon == end {
         fail ParseError.RelativeUrlWithoutBase
     }
-    if cursor_starts_with_byte(raw_input, cur, '#') {
-        return parser_fragment_only(move p, base_url, raw_input, cur)?
+
+    // General WHATWG state machine fallback (handles `file:`, tabs/newlines in scheme/authority, non-special with `/`)
+    let cur: Cursor = Cursor { pos: start, end }
+    let p: Parser = parser_new((end - start) + 16u64, .UrlParser)
+    if parser_parse_scheme(mut p, raw_input, cur) is .Some(remaining) {
+        return parser_parse_with_scheme(move p, raw_input, remaining, .None)?
     }
+    fail ParseError.RelativeUrlWithoutBase
+}
+
+/// Zero-clone entry point of `Url.join(base, relative)` and `Url.parse_with_base(input, base)`.
+@overflow(wrap)
+priv fn parse_url_with_base_ref(raw_input: str, base_url: Url) -> Url fails { ParseError } {
+    let bytes: [u8] = raw_input
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && is_c0_or_space(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_c0_or_space(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+
+    // Fast scheme check (skipped in 1 compare when input starts with `.`, `/`, `?`, `#`, `\`, or is empty!)
+    let colon: u64 = scan_scheme_fast(bytes, start, end)
+    if colon < end {
+        let fs: FastScheme = classify_fast_scheme(bytes, start, colon)
+        match fs {
+            .Http | .Https | .Ws | .Wss | .Ftp => {
+                let p: u64 = colon + 1u64
+                let slashes: u64 = 0u64
+                let hit_tab: bool = false
+                while p < end {
+                    let b: u8 = bytes[p]
+                    if b == '/' || b == '\\' {
+                        slashes += 1u64
+                        p += 1u64
+                    } else if is_tab_or_newline(b) {
+                        hit_tab = true
+                        break
+                    } else {
+                        break
+                    }
+                }
+                if !hit_tab {
+                    let base_s: view str = base_url.scheme()
+                    let same_scheme: bool = (colon - start) == base_s.len() && {
+                        let bb: [u8] = base_s
+                        let eq: bool = true
+                        let k: u64 = 0u64
+                        while k < bb.len() {
+                            let c: u8 = bytes[start + k]
+                            let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                            if lc != bb[k] {
+                                eq = false
+                                break
+                            }
+                            k += 1u64
+                        }
+                        eq
+                    }
+                    if slashes >= 2u64 || !same_scheme {
+                        if parse_special_after_slashes_fast(fs, raw_input, bytes, p, end)? is .Some(u) {
+                            return u
+                        }
+                        let cur: Cursor = Cursor { pos: start, end }
+                        let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+                        if parser_parse_scheme(mut p_slow, raw_input, cur) is .Some(remaining) {
+                            return parser_parse_with_scheme(move p_slow, raw_input, remaining, .Some(base_url.clone()))?
+                        }
+                    } else {
+                        // Same special scheme with < 2 slashes: fall through to relative against `base_url` starting at `colon + 1`
+                        start = colon + 1u64
+                        while start < end && is_tab_or_newline(bytes[start]) {
+                            start += 1u64
+                        }
+                    }
+                } else {
+                    let cur: Cursor = Cursor { pos: start, end }
+                    let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+                    if parser_parse_scheme(mut p_slow, raw_input, cur) is .Some(remaining) {
+                        return parser_parse_with_scheme(move p_slow, raw_input, remaining, .Some(base_url.clone()))?
+                    }
+                }
+            }
+            .NotSpecial | .File => {
+                let cur: Cursor = Cursor { pos: start, end }
+                let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+                if parser_parse_scheme(mut p_slow, raw_input, cur) is .Some(remaining) {
+                    return parser_parse_with_scheme(move p_slow, raw_input, remaining, .Some(base_url.clone()))?
+                }
+            }
+        }
+    } else if colon > end {
+        // Tab/newline inside candidate scheme -> general parser
+        let cur: Cursor = Cursor { pos: start, end }
+        let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+        if parser_parse_scheme(mut p_slow, raw_input, cur) is .Some(remaining) {
+            return parser_parse_with_scheme(move p_slow, raw_input, remaining, .Some(base_url.clone()))?
+        }
+    }
+
+    // No-scheme relative path against borrowed `base_url`!
+    if start == end {
+        let before_frag: view str = copy_base_before_fragment(base_url)
+        let out: std.text.Builder = std.text.Builder.with_capacity(before_frag.len())
+        out.push_str(before_frag)
+        return Url {
+            serialization: out.finish()
+            scheme_end: base_url.scheme_end
+            username_end: base_url.username_end
+            host_start: base_url.host_start
+            host_end: base_url.host_end
+            host: base_url.host
+            port: base_url.port
+            path_start: base_url.path_start
+            query_start: base_url.query_start
+            fragment_start: .None
+        }
+    }
+
+    let first_b: u8 = bytes[start]
+    if first_b == '#' {
+        let before: view str = copy_base_before_fragment(base_url)
+        let frag_start: u32 = to_u32_offset(before.len())?
+        let out: std.text.Builder = std.text.Builder.with_capacity(before.len() + (end - start) + 8u64)
+        out.push_str(before)
+        out.push_byte('#')
+        parse_fragment_fast(mut out, raw_input, bytes, start + 1u64, end)
+        return Url {
+            serialization: out.finish()
+            scheme_end: base_url.scheme_end
+            username_end: base_url.username_end
+            host_start: base_url.host_start
+            host_end: base_url.host_end
+            host: base_url.host
+            port: base_url.port
+            path_start: base_url.path_start
+            query_start: base_url.query_start
+            fragment_start: .Some(frag_start)
+        }
+    }
+
     if base_url.cannot_be_a_base() {
         fail ParseError.RelativeUrlWithCannotBeABaseBase
     }
-    let st: SchemeType = SchemeType.from_scheme(base_url.scheme())
-    if st.is_file() {
-        parser_parse_file(move p, raw_input, cur, .Some(base_url.clone()))?
-    } else {
-        parser_parse_relative(move p, raw_input, cur, st, base_url)?
+
+    let base_bytes: [u8] = base_url.serialization
+    let base_fs: FastScheme = classify_fast_scheme(base_bytes, 0u64, base_url.scheme_end.to_u64())
+    if base_fs == .File || base_fs == .NotSpecial {
+        let cur: Cursor = Cursor { pos: start, end }
+        let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+        if base_fs == .File {
+            return parser_parse_file(move p_slow, raw_input, cur, .Some(base_url.clone()))?
+        }
+        return parser_parse_relative(move p_slow, raw_input, cur, .NotSpecial, base_url)?
+    }
+
+    // Fast path for `.SpecialNotFile` (`http`/`https`/`ws`/`wss`/`ftp`) relative resolution!
+    if first_b == '?' {
+        let before_q: view str = copy_base_before_query(base_url)
+        let out: std.text.Builder = std.text.Builder.with_capacity(before_q.len() + (end - start) + 8u64)
+        out.push_str(before_q)
+        let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+            parse_query_and_fragment_fast(mut out, true, raw_input, bytes, start, end)?
+        return Url {
+            serialization: out.finish()
+            scheme_end: base_url.scheme_end
+            username_end: base_url.username_end
+            host_start: base_url.host_start
+            host_end: base_url.host_end
+            host: base_url.host
+            port: base_url.port
+            path_start: base_url.path_start
+            query_start
+            fragment_start
+        }
+    }
+
+    if first_b == '/' || first_b == '\\' {
+        let next_p: u64 = start + 1u64
+        while next_p < end && is_tab_or_newline(bytes[next_p]) {
+            next_p += 1u64
+        }
+        if next_p < end && (bytes[next_p] == '/' || bytes[next_p] == '\\') {
+            // Scheme-relative URL (`//host/...`): skip all leading `/` and `\`
+            let after_slashes: u64 = next_p + 1u64
+            let hit_tab: bool = false
+            while after_slashes < end {
+                let b: u8 = bytes[after_slashes]
+                if b == '/' || b == '\\' {
+                    after_slashes += 1u64
+                } else if is_tab_or_newline(b) {
+                    hit_tab = true
+                    break
+                } else {
+                    break
+                }
+            }
+            if !hit_tab {
+                if parse_special_after_slashes_fast(base_fs, raw_input, bytes, after_slashes, end)? is .Some(u) {
+                    return u
+                }
+            }
+            let cur: Cursor = Cursor { pos: start, end }
+            let p_slow: Parser = parser_new(base_url.serialization.len() + (end - start) + 16u64, .UrlParser)
+            return parser_parse_relative(move p_slow, raw_input, cur, .SpecialNotFile, base_url)?
+        }
+        // Root-relative path (`/foo/bar?...#...`)
+        let ps_u64: u64 = base_url.path_start.to_u64()
+        let out: std.text.Builder = std.text.Builder.with_capacity(ps_u64 + (end - start) + 8u64)
+        out.push_str_range(base_url.serialization, 0u64, ps_u64)
+        out.push_byte('/')
+        let after_path: u64 = parse_path_special_fast(mut out, ps_u64, true, raw_input, bytes, next_p, end)
+        let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+            parse_query_and_fragment_fast(mut out, true, raw_input, bytes, after_path, end)?
+        return Url {
+            serialization: out.finish()
+            scheme_end: base_url.scheme_end
+            username_end: base_url.username_end
+            host_start: base_url.host_start
+            host_end: base_url.host_end
+            host: base_url.host
+            port: base_url.port
+            path_start: base_url.path_start
+            query_start
+            fragment_start
+        }
+    }
+
+    // Regular relative path (`../sibling/...`, `./child/...`, `sub/dir/...`)
+    let before_q: view str = copy_base_before_query(base_url)
+    let ps_u64: u64 = base_url.path_start.to_u64()
+    // Find last `/` in `base_url.serialization[ps_u64..before_q.len()]` directly without copying popped filename!
+    let base_keep_end: u64 = before_q.len()
+    let scan: u64 = base_keep_end
+    while scan > ps_u64 {
+        scan -= 1u64
+        if base_bytes[scan] == '/' {
+            base_keep_end = scan + 1u64
+            break
+        }
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(base_keep_end + (end - start) + 8u64)
+    out.push_str_range(base_url.serialization, 0u64, base_keep_end)
+    if out.len() == ps_u64 {
+        out.push_byte('/')
+    }
+    let after_path: u64 = parse_path_special_fast(mut out, ps_u64, true, raw_input, bytes, start, end)
+    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+        parse_query_and_fragment_fast(mut out, true, raw_input, bytes, after_path, end)?
+    Url {
+        serialization: out.finish()
+        scheme_end: base_url.scheme_end
+        username_end: base_url.username_end
+        host_start: base_url.host_start
+        host_end: base_url.host_end
+        host: base_url.host
+        port: base_url.port
+        path_start: base_url.path_start
+        query_start
+        fragment_start
+    }
+}
+
+/// Entry point of the WHATWG basic URL parser.
+priv fn parse_url_with_optional_base(raw_input: str, base_opt: Option<Url>) -> Url fails { ParseError } {
+    match base_opt {
+        .None => parse_url_no_base(raw_input)?
+        .Some(base_url) => parse_url_with_base_ref(raw_input, base_url)?
     }
 }
 
@@ -1428,31 +2676,12 @@ priv fn parser_parse_query(
     src: str,
     cur: Cursor
 ) -> Option<Cursor> {
-    let set: AsciiSet = if scheme_type.is_special() { SPECIAL_QUERY } else { QUERY }
-    let pos: u64 = cur.pos
-    let end: u64 = cur.end
-    let chunk_start: u64 = pos
-    while pos < end {
-        let b: u8 = src.byte(pos)
-        if is_tab_or_newline(b) {
-            if pos > chunk_start {
-                utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
-            }
-            pos += 1u64
-            chunk_start = pos
-        } else if b == '#' && p.context == .UrlParser {
-            if pos > chunk_start {
-                utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
-            }
-            return .Some(Cursor { pos: pos + 1u64, end })
-        } else {
-            pos += 1u64
-        }
+    let bytes: [u8] = src
+    let is_url_parser: bool = p.context == .UrlParser
+    match parse_query_fast(mut p.serialization, scheme_type.is_special(), is_url_parser, src, bytes, cur.pos, cur.end) {
+        .Some(after_hash) => .Some(Cursor { pos: after_hash, end: cur.end })
+        .None => .None
     }
-    if pos > chunk_start {
-        utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
-    }
-    .None
 }
 
 priv fn parser_fragment_only(move p: Parser, base_url: Url, src: str, cur: Cursor) -> Url fails { ParseError } {
@@ -1477,22 +2706,6 @@ priv fn parser_fragment_only(move p: Parser, base_url: Url, src: str, cur: Curso
 }
 
 priv fn parser_parse_fragment(mut p: Parser, src: str, cur: Cursor) {
-    let pos: u64 = cur.pos
-    let end: u64 = cur.end
-    let chunk_start: u64 = pos
-    while pos < end {
-        let b: u8 = src.byte(pos)
-        if is_tab_or_newline(b) {
-            if pos > chunk_start {
-                utf8_percent_encode_into(src[chunk_start..pos], FRAGMENT, mut p.serialization)
-            }
-            pos += 1u64
-            chunk_start = pos
-        } else {
-            pos += 1u64
-        }
-    }
-    if pos > chunk_start {
-        utf8_percent_encode_into(src[chunk_start..pos], FRAGMENT, mut p.serialization)
-    }
+    let bytes: [u8] = src
+    parse_fragment_fast(mut p.serialization, src, bytes, cur.pos, cur.end)
 }

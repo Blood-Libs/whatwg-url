@@ -5,7 +5,7 @@
 /// compatible with native, VM, and freestanding `wasm32-unknown-unknown`.
 Package {
     name: "whatwg_url"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

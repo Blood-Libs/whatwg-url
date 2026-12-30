@@ -14,12 +14,39 @@ pub enum SchemeType {
 }
 
 /// Classifies a lowercased ASCII scheme string into its WHATWG `SchemeType`.
+@inline
 pub fn SchemeType.from_scheme(scheme: str) -> SchemeType {
-    match scheme {
-        "http" | "https" | "ws" | "wss" | "ftp" => .SpecialNotFile
-        "file" => .File
-        _ => .NotSpecial
+    let b: [u8] = scheme
+    let n: u64 = b.len()
+    if n == 5u64 {
+        if b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' && b[4u64] == 's' {
+            return .SpecialNotFile
+        }
+        return .NotSpecial
     }
+    if n == 4u64 {
+        if b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' {
+            return .SpecialNotFile
+        }
+        if b[0u64] == 'f' && b[1u64] == 'i' && b[2u64] == 'l' && b[3u64] == 'e' {
+            return .File
+        }
+        return .NotSpecial
+    }
+    if n == 2u64 {
+        if b[0u64] == 'w' && b[1u64] == 's' {
+            return .SpecialNotFile
+        }
+        return .NotSpecial
+    }
+    if n == 3u64 {
+        if (b[0u64] == 'w' && b[1u64] == 's' && b[2u64] == 's')
+            || (b[0u64] == 'f' && b[1u64] == 't' && b[2u64] == 'p')
+        {
+            return .SpecialNotFile
+        }
+    }
+    .NotSpecial
 }
 
 /// Returns `true` for special schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
@@ -39,13 +66,37 @@ pub fn SchemeType.is_file(st: SchemeType) -> bool {
 
 /// Returns the known WHATWG default port for a special scheme (`http`/`ws` = 80,
 /// `https`/`wss` = 443, `ftp` = 21), or `.None` for `file` and non-special schemes.
+@inline
 pub fn default_port(scheme: str) -> Option<u16> {
-    match scheme {
-        "http" | "ws" => .Some(80u16)
-        "https" | "wss" => .Some(443u16)
-        "ftp" => .Some(21u16)
-        _ => .None
+    let b: [u8] = scheme
+    let n: u64 = b.len()
+    if n == 5u64 {
+        if b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' && b[4u64] == 's' {
+            return .Some(443u16)
+        }
+        return .None
     }
+    if n == 4u64 {
+        if b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' {
+            return .Some(80u16)
+        }
+        return .None
+    }
+    if n == 2u64 {
+        if b[0u64] == 'w' && b[1u64] == 's' {
+            return .Some(80u16)
+        }
+        return .None
+    }
+    if n == 3u64 {
+        if b[0u64] == 'w' && b[1u64] == 's' && b[2u64] == 's' {
+            return .Some(443u16)
+        }
+        if b[0u64] == 'f' && b[1u64] == 't' && b[2u64] == 'p' {
+            return .Some(21u16)
+        }
+    }
+    .None
 }
 
 /// The origin of a URL per `https://url.spec.whatwg.org/#origin`.

@@ -39,22 +39,18 @@ pub fn QueryPairs.from_pairs(move pairs: Vec<QueryPair>) -> QueryPairs {
 
 /// Parses raw `application/x-www-form-urlencoded` bytes into a `Vec<QueryPair>`
 /// without stripping any leading `?` (matches `form_urlencoded::parse`).
+@overflow(wrap)
 pub fn form_urlencoded_parse(input: [u8]) -> Vec<QueryPair> {
-    let pairs: Vec<QueryPair> = []
     let n: u64 = input.len()
+    if n == 0u64 {
+        return []
+    }
+    let pairs: Vec<QueryPair> = Vec.with_capacity<QueryPair>(4u64)
     let pos: u64 = 0u64
     while pos < n {
-        // Find next `&`
-        let seq_end: u64 = pos
-        while seq_end < n && input[seq_end] != '&' {
-            seq_end += 1u64
-        }
+        let seq_end: u64 = std.bytes.find_byte(input, pos, n, '&')
         if seq_end > pos {
-            // Find first `=` inside `pos..seq_end`
-            let eq_pos: u64 = pos
-            while eq_pos < seq_end && input[eq_pos] != '=' {
-                eq_pos += 1u64
-            }
+            let eq_pos: u64 = std.bytes.find_byte(input, pos, seq_end, '=')
             let key: str = form_urldecode_bytes(input[pos..eq_pos])
             let value: str = if eq_pos < seq_end {
                 form_urldecode_bytes(input[(eq_pos + 1u64)..seq_end])
@@ -84,16 +80,39 @@ pub fn form_urlencoded_serialize(pairs: [QueryPair]) -> str {
     out.finish()
 }
 
+/// Fast parser for valid UTF-8 `application/x-www-form-urlencoded` strings (`Url.query_pairs` / `QueryPairs.parse`).
+@overflow(wrap)
+priv fn form_urlencoded_parse_str(src: str, start: u64) -> Vec<QueryPair> {
+    let input: [u8] = src
+    let n: u64 = input.len()
+    if start >= n {
+        return []
+    }
+    let pairs: Vec<QueryPair> = Vec.with_capacity<QueryPair>(4u64)
+    let pos: u64 = start
+    while pos < n {
+        let seq_end: u64 = std.bytes.find_byte(input, pos, n, '&')
+        if seq_end > pos {
+            let eq_pos: u64 = std.bytes.find_byte(input, pos, seq_end, '=')
+            let key: str = form_urldecode_str_range(src, input, pos, eq_pos)
+            let value: str = if eq_pos < seq_end {
+                form_urldecode_str_range(src, input, eq_pos + 1u64, seq_end)
+            } else {
+                ""
+            }
+            pairs.push(QueryPair { key: move key, value: move value })
+        }
+        pos = if seq_end < n { seq_end + 1u64 } else { n }
+    }
+    pairs
+}
+
 /// Parses a query string per WHATWG `URLSearchParams`: strips a single optional leading `?`,
 /// then decodes `application/x-www-form-urlencoded` pairs.
 pub fn QueryPairs.parse(input: str) -> QueryPairs {
     let bytes: [u8] = input
-    let slice: [u8] = if bytes.len() > 0u64 && bytes[0u64] == '?' {
-        bytes[1u64..bytes.len()]
-    } else {
-        bytes
-    }
-    QueryPairs { pairs: form_urlencoded_parse(slice) }
+    let start: u64 = if bytes.len() > 0u64 && bytes[0u64] == '?' { 1u64 } else { 0u64 }
+    QueryPairs { pairs: form_urlencoded_parse_str(input, start) }
 }
 
 /// Parses raw `application/x-www-form-urlencoded` bytes without stripping a leading `?`.

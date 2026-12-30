@@ -55,19 +55,21 @@ impl std.Show for Url {
 }
 
 /// Parses an absolute URL string according to the WHATWG URL Living Standard.
+@inline
 pub fn Url.parse(input: str) -> Url fails { ParseError } {
-    parse_url_with_optional_base(input, .None)?
+    parse_url_no_base(input)?
 }
 
 /// Parses a URL string (absolute or relative) against `base` according to the WHATWG URL Standard.
+@inline
 pub fn Url.parse_with_base(input: str, base: Url) -> Url fails { ParseError } {
-    parse_url_with_optional_base(input, .Some(base.clone()))?
+    parse_url_with_base_ref(input, base)?
 }
 
 /// Resolves `relative` against `base` (alias for `Url.parse_with_base(relative, base)`).
 @inline
 pub fn Url.join(base: Url, relative: str) -> Url fails { ParseError } {
-    parse_url_with_optional_base(relative, .Some(base.clone()))?
+    parse_url_with_base_ref(relative, base)?
 }
 
 /// Returns the canonical serialized URL as a zero-copy `view str`.
@@ -97,11 +99,12 @@ pub fn Url.is_special(u: Url) -> bool {
 /// Returns `true` if this URL has an authority (`scheme://...`).
 @inline
 pub fn Url.has_authority(u: Url) -> bool {
+    let sb: [u8] = u.serialization
     let se: u64 = u.scheme_end.to_u64()
-    u.serialization.len() >= se + 3u64
-        && u.serialization.byte(se) == ':'
-        && u.serialization.byte(se + 1u64) == '/'
-        && u.serialization.byte(se + 2u64) == '/'
+    sb.len() >= se + 3u64
+        && sb[se] == ':'
+        && sb[se + 1u64] == '/'
+        && sb[se + 2u64] == '/'
 }
 
 /// Returns the authority (`userinfo@host:port`) as a zero-copy `view str`, or `""` if absent.
@@ -117,8 +120,9 @@ pub fn Url.authority(u: Url) -> view str {
 /// Returns `true` if this URL has an opaque path (cannot be used as a base URL for relative resolution).
 @inline
 pub fn Url.cannot_be_a_base(u: Url) -> bool {
+    let sb: [u8] = u.serialization
     let after_colon: u64 = u.scheme_end.to_u64() + 1u64
-    !(after_colon < u.serialization.len() && u.serialization.byte(after_colon) == '/')
+    !(after_colon < sb.len() && sb[after_colon] == '/')
 }
 
 /// Returns the percent-encoded username as a zero-copy `view str` (or `""` if none).
@@ -133,11 +137,12 @@ pub fn Url.username(u: Url) -> view str {
 
 /// Returns the percent-encoded password as a zero-copy `Option<view str>`.
 pub fn Url.password(u: Url) -> Option<view str> {
+    let sb: [u8] = u.serialization
     let ue: u64 = u.username_end.to_u64()
     let hs: u64 = u.host_start.to_u64()
     if u.has_authority()
-        && ue < u.serialization.len()
-        && u.serialization.byte(ue) == ':'
+        && ue < sb.len()
+        && sb[ue] == ':'
         && ue + 1u64 < hs
     {
         .Some(u.serialization[(ue + 1u64)..(hs - 1u64)])
@@ -248,10 +253,7 @@ pub fn Url.query(u: Url) -> Option<view str> {
 /// Parses this URL's query string (if any) into `QueryPairs` (`application/x-www-form-urlencoded`).
 pub fn Url.query_pairs(u: Url) -> QueryPairs {
     match u.query() {
-        .Some(q) => {
-            let bytes: [u8] = q
-            QueryPairs.parse_raw(bytes)
-        }
+        .Some(q) => QueryPairs { pairs: form_urlencoded_parse_str(q, 0u64) }
         .None => QueryPairs.new()
     }
 }
@@ -386,95 +388,85 @@ priv fn split_slash_views(s: view str) -> Vec<view str> {
 // `set_path`, `set_query`, `set_query_pairs`, `set_fragment`)
 // -----------------------------------------------------------------------------
 
-priv fn Url.take_fragment(mut u: Url) -> Option<str> {
-    match u.fragment_start {
-        .None => .None
-        .Some(fs) => {
-            let frag: str = u.serialization[(fs.to_u64() + 1u64)..u.serialization.len()].clone()
-            let kept: str = u.serialization[0u64..fs.to_u64()].clone()
-            u.serialization = move kept
-            u.fragment_start = .None
-            .Some(move frag)
-        }
-    }
-}
-
-priv fn Url.restore_fragment(mut u: Url, frag_opt: Option<str>) {
-    if frag_opt is .Some(frag) {
-        let fs: u32 = u.serialization.len().to_u32()
-        let out: std.text.Builder = std.text.Builder.from_str(u.serialization)
-        out.push_byte('#')
-        out.push_str(frag)
-        u.serialization = out.finish()
-        u.fragment_start = .Some(fs)
-    }
-}
-
-priv fn Url.take_after_path(mut u: Url) -> str {
-    let split_opt: Option<u32> = match u.query_start {
-        .Some(qs) => .Some(qs)
-        .None => u.fragment_start
-    }
-    match split_opt {
-        .None => ""
-        .Some(idx) => {
-            let after: str = u.serialization[idx.to_u64()..u.serialization.len()].clone()
-            let before: str = u.serialization[0u64..idx.to_u64()].clone()
-            u.serialization = move before
-            after
-        }
-    }
-}
-
-priv fn Url.restore_after_path(mut u: Url, old_after_pos: u32, after_path: str) {
-    let new_after_pos: u32 = u.serialization.len().to_u32()
-    if u.query_start is .Some(qs) {
-        u.query_start = .Some(qs - old_after_pos + new_after_pos)
-    }
-    if u.fragment_start is .Some(fs) {
-        u.fragment_start = .Some(fs - old_after_pos + new_after_pos)
-    }
-    if !after_path.is_empty() {
-        let out: std.text.Builder = std.text.Builder.from_str(u.serialization)
-        out.push_str(after_path)
-        u.serialization = out.finish()
-    }
-}
-
 /// Changes this URL's fragment identifier (`None` removes `#...`).
 pub fn Url.set_fragment(mut u: Url, fragment: Option<str>) {
-    if u.fragment_start is .Some(fs) {
-        u.serialization = u.serialization[0u64..fs.to_u64()].clone()
-        u.fragment_start = .None
+    let prefix_end: u64 = match u.fragment_start {
+        .Some(fs) => fs.to_u64()
+        .None => u.serialization.len()
     }
-    if fragment is .Some(input) {
-        let fs: u32 = u.serialization.len().to_u32()
-        let p: Parser = parser_from_str(u.serialization, .Setter)
-        p.serialization.push_byte('#')
-        parser_parse_fragment(mut p, input, cursor_new_no_trim(input))
-        u.serialization = p.serialization.finish()
-        u.fragment_start = .Some(fs)
+    match fragment {
+        .None => {
+            if u.fragment_start.is_some() {
+                let out: std.text.Builder = std.text.Builder.with_capacity(prefix_end)
+                out.push_str_range(u.serialization, 0u64, prefix_end)
+                u.serialization = out.finish()
+                u.fragment_start = .None
+            }
+        }
+        .Some(input) => {
+            let ib: [u8] = input
+            let out: std.text.Builder = std.text.Builder.with_capacity(prefix_end + 1u64 + ib.len() + 8u64)
+            out.push_str_range(u.serialization, 0u64, prefix_end)
+            let fs: u32 = prefix_end.to_u32()
+            out.push_byte('#')
+            parse_fragment_fast(mut out, input, ib, 0u64, ib.len())
+            u.serialization = out.finish()
+            u.fragment_start = .Some(fs)
+        }
     }
 }
 
 /// Changes this URL's query string (`None` removes `?...`).
 pub fn Url.set_query(mut u: Url, query: Option<str>) {
-    let frag: Option<str> = u.take_fragment()
-    if u.query_start is .Some(qs) {
-        u.serialization = u.serialization[0u64..qs.to_u64()].clone()
-        u.query_start = .None
+    let slen: u64 = u.serialization.len()
+    let frag_start_u64: u64 = match u.fragment_start {
+        .Some(fs) => fs.to_u64()
+        .None => slen
     }
-    if query is .Some(input) {
-        let qs: u32 = u.serialization.len().to_u32()
-        let st: SchemeType = SchemeType.from_scheme(u.scheme())
-        let se: u32 = u.scheme_end
-        let p: Parser = parser_from_str(u.serialization, .Setter)
-        p.serialization.push_byte('?')
-        let _ = parser_parse_query(mut p, st, se, input, cursor_new_trim_tab_and_newlines(input))
-        u.serialization = p.serialization.finish()
-        u.query_start = .Some(qs)
+    let prefix_end: u64 = match u.query_start {
+        .Some(qs) => qs.to_u64()
+        .None => frag_start_u64
     }
-    u.restore_fragment(frag)
+    match query {
+        .None => {
+            if u.query_start.is_none() {
+                return
+            }
+            let frag_len: u64 = slen - frag_start_u64
+            let out: std.text.Builder = std.text.Builder.with_capacity(prefix_end + frag_len)
+            out.push_str_range(u.serialization, 0u64, prefix_end)
+            if frag_len > 0u64 {
+                u.fragment_start = .Some(prefix_end.to_u32())
+                out.push_str_range(u.serialization, frag_start_u64, frag_len)
+            }
+            u.query_start = .None
+            u.serialization = out.finish()
+        }
+        .Some(input) => {
+            let ib: [u8] = input
+            let is_start: u64 = 0u64
+            let is_end: u64 = ib.len()
+            while is_start < is_end && is_tab_or_newline(ib[is_start]) {
+                is_start += 1u64
+            }
+            while is_end > is_start && is_tab_or_newline(ib[is_end - 1u64]) {
+                is_end -= 1u64
+            }
+            let frag_len: u64 = slen - frag_start_u64
+            let is_special: bool = u.is_special()
+            let out: std.text.Builder = std.text.Builder.with_capacity(prefix_end + 1u64 + (is_end - is_start) + frag_len + 8u64)
+            out.push_str_range(u.serialization, 0u64, prefix_end)
+            let new_qs: u32 = prefix_end.to_u32()
+            out.push_byte('?')
+            let _ = parse_query_fast(mut out, is_special, false, input, ib, is_start, is_end)
+            if frag_len > 0u64 {
+                u.fragment_start = .Some(out.len().to_u32())
+                out.push_str_range(u.serialization, frag_start_u64, frag_len)
+            }
+            u.query_start = .Some(new_qs)
+            u.serialization = out.finish()
+        }
+    }
 }
 
 /// Replaces this URL's query string with the `application/x-www-form-urlencoded` serialization of `pairs`.
@@ -487,43 +479,82 @@ pub fn Url.set_query_pairs(mut u: Url, pairs: QueryPairs) {
     }
 }
 
-/// Changes this URL's path.
+/// Changes this URL's path in a single pre-sized allocation.
 pub fn Url.set_path(mut u: Url, path: str) {
-    let after_path: str = u.take_after_path()
-    let old_after_pos: u32 = u.serialization.len().to_u32()
+    let slen: u64 = u.serialization.len()
+    let old_after_pos_u64: u64 = match u.query_start {
+        .Some(qs) => qs.to_u64()
+        .None => match u.fragment_start {
+            .Some(fs) => fs.to_u64()
+            .None => slen
+        }
+    }
+    let old_after_pos: u32 = old_after_pos_u64.to_u32()
+    let after_len: u64 = slen - old_after_pos_u64
+    let ps_u64: u64 = u.path_start.to_u64()
     let is_opaque: bool = u.cannot_be_a_base()
     let st: SchemeType = SchemeType.from_scheme(u.scheme())
+
+    // Single-allocation fast path for `.SpecialNotFile` (`http`/`https`/`ws`/`wss`/`ftp`)
+    if !is_opaque && st == .SpecialNotFile {
+        let pb: [u8] = path
+        let plen: u64 = pb.len()
+        let out: std.text.Builder = std.text.Builder.with_capacity(ps_u64 + plen + after_len + 8u64)
+        out.push_str_range(u.serialization, 0u64, ps_u64)
+        out.push_byte('/')
+        let p_in: u64 = 0u64
+        while p_in < plen && is_tab_or_newline(pb[p_in]) {
+            p_in += 1u64
+        }
+        if p_in < plen && (pb[p_in] == '/' || pb[p_in] == '\\') {
+            p_in += 1u64
+        }
+        let _ = parse_path_special_fast(mut out, ps_u64, false, path, pb, p_in, plen)
+        let new_after_pos: u32 = out.len().to_u32()
+        if after_len > 0u64 {
+            out.push_str_range(u.serialization, old_after_pos_u64, after_len)
+            if u.query_start is .Some(qs) {
+                u.query_start = .Some(qs - old_after_pos + new_after_pos)
+            }
+            if u.fragment_start is .Some(fs) {
+                u.fragment_start = .Some(fs - old_after_pos + new_after_pos)
+            }
+        }
+        u.serialization = out.finish()
+        return
+    }
+
+    // General path (`file:`, non-special, or opaque) in a single pre-sized Builder
     let has_host: bool = u.has_host()
-    let prefix: str = u.serialization[0u64..u.path_start.to_u64()].clone()
-    let p: Parser = parser_from_str(prefix, .Setter)
+    let p: Parser = parser_new(ps_u64 + path.len() + after_len + 8u64, .Setter)
+    p.serialization.push_str_range(u.serialization, 0u64, ps_u64)
     if is_opaque {
-        if path.starts_with("/") {
+        let pb: [u8] = path
+        if pb.len() > 0u64 && pb[0u64] == '/' {
             p.serialization.push_str("%2F")
-            let rest: view str = path[1u64..path.len()]
-            let _ = parser_parse_cannot_be_a_base_path(mut p, rest, cursor_new_no_trim(rest))
+            let _ = parse_opaque_path_fast(mut p.serialization, false, path, pb, 1u64, pb.len())
         } else {
-            let _ = parser_parse_cannot_be_a_base_path(mut p, path, cursor_new_no_trim(path))
+            let _ = parse_opaque_path_fast(mut p.serialization, false, path, pb, 0u64, pb.len())
         }
     } else {
         let _ = parser_parse_path_start(mut p, st, mut has_host, path, cursor_new_no_trim(path))
         let se: u64 = u.scheme_end.to_u64()
-        let ps: u64 = u.path_start.to_u64()
         let need_insert_dot: bool = false
         let need_remove_dot: bool = false
         {
             let sbytes: [u8] = p.serialization.view_of()
-            let slen: u64 = sbytes.len()
-            if ps == se + 1u64 {
-                if slen >= ps + 2u64 && sbytes[ps] == '/' && sbytes[ps + 1u64] == '/' {
+            let cur_len: u64 = sbytes.len()
+            if ps_u64 == se + 1u64 {
+                if cur_len >= ps_u64 + 2u64 && sbytes[ps_u64] == '/' && sbytes[ps_u64 + 1u64] == '/' {
                     need_insert_dot = true
                 }
-            } else if ps == se + 3u64
-                && slen >= ps
+            } else if ps_u64 == se + 3u64
+                && cur_len >= ps_u64
                 && sbytes[se] == ':'
                 && sbytes[se + 1u64] == '/'
                 && sbytes[se + 2u64] == '.'
             {
-                let has_ds: bool = slen >= ps + 2u64 && sbytes[ps] == '/' && sbytes[ps + 1u64] == '/'
+                let has_ds: bool = cur_len >= ps_u64 + 2u64 && sbytes[ps_u64] == '/' && sbytes[ps_u64 + 1u64] == '/'
                 if !has_ds {
                     need_remove_dot = true
                 }
@@ -531,23 +562,32 @@ pub fn Url.set_path(mut u: Url, path: str) {
         }
         if need_insert_dot {
             let full: str = p.serialization.finish()
-            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len() + 2u64)
-            rebuilt.push_str_range(full, 0u64, ps)
+            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len() + after_len + 2u64)
+            rebuilt.push_str_range(full, 0u64, ps_u64)
             rebuilt.push_str("/.")
-            rebuilt.push_str_range(full, ps, full.len() - ps)
+            rebuilt.push_str_range(full, ps_u64, full.len() - ps_u64)
             p.serialization = move rebuilt
             u.path_start += 2u32
         } else if need_remove_dot {
             let full: str = p.serialization.finish()
-            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len())
+            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len() + after_len)
             rebuilt.push_str_range(full, 0u64, se + 1u64)
-            rebuilt.push_str_range(full, ps, full.len() - ps)
+            rebuilt.push_str_range(full, ps_u64, full.len() - ps_u64)
             p.serialization = move rebuilt
             u.path_start -= 2u32
         }
     }
+    let new_after_pos: u32 = p.serialization.len().to_u32()
+    if after_len > 0u64 {
+        p.serialization.push_str_range(u.serialization, old_after_pos_u64, after_len)
+        if u.query_start is .Some(qs) {
+            u.query_start = .Some(qs - old_after_pos + new_after_pos)
+        }
+        if u.fragment_start is .Some(fs) {
+            u.fragment_start = .Some(fs - old_after_pos + new_after_pos)
+        }
+    }
     u.serialization = p.serialization.finish()
-    u.restore_after_path(old_after_pos, after_path)
 }
 
 priv fn Url.set_port_internal(mut u: Url, new_port: Option<u16>) {
