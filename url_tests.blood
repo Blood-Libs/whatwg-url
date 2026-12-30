@@ -1,0 +1,228 @@
+/// Unit tests for `Url` parsing, getters, resolution (`join` / `make_relative`),
+/// mutators, traits (`Eq`, `Ord`, `Hash`, `Show`), and invariants.
+namespace whatwg_url
+
+test "url_getters_full_components" {
+    let u: Url = Url.parse("https://alice:s3cr3t@caf\u{00e9}.example:8443/a/b/c?x=1&y=two#sec")?
+    assert u.as_str() == "https://alice:s3cr3t@xn--caf-dma.example:8443/a/b/c?x=1&y=two#sec"
+    assert u.scheme() == "https"
+    assert u.protocol() == "https:"
+    assert u.is_special()
+    assert u.has_authority()
+    assert !u.cannot_be_a_base()
+    assert u.authority() == "alice:s3cr3t@xn--caf-dma.example:8443"
+    assert u.username() == "alice"
+    assert u.password() == .Some("s3cr3t")
+    assert u.has_host()
+    assert u.host_str() == .Some("xn--caf-dma.example")
+    assert u.domain() == .Some("xn--caf-dma.example")
+    assert u.host() == .Some(Host.Domain("xn--caf-dma.example"))
+    assert u.port() == .Some(8443u16)
+    assert u.port_or_known_default() == .Some(8443u16)
+    assert u.path() == "/a/b/c"
+    assert u.query() == .Some("x=1&y=two")
+    assert u.fragment() == .Some("sec")
+    assert u.check_invariants()
+
+    let .Some(segs) = u.path_segments() else { assert false; return }
+    assert segs.len() == 3u64
+    assert segs[0u64] == "a"
+    assert segs[1u64] == "b"
+    assert segs[2u64] == "c"
+
+    let qp: QueryPairs = u.query_pairs()
+    assert qp.get("x") == .Some("1")
+    assert qp.get("y") == .Some("two")
+}
+
+test "url_default_ports_and_opaque_schemes" {
+    let h: Url = Url.parse("http://example.com:80/")?
+    assert h.as_str() == "http://example.com/"
+    assert h.port() == .None
+    assert h.port_or_known_default() == .Some(80u16)
+
+    let f: Url = Url.parse("ftp://example.com:21/pub")?
+    assert f.as_str() == "ftp://example.com/pub"
+    assert f.port() == .None
+    assert f.port_or_known_default() == .Some(21u16)
+
+    let ws: Url = Url.parse("wss://example.com:443/live")?
+    assert ws.as_str() == "wss://example.com/live"
+    assert ws.port() == .None
+    assert ws.port_or_known_default() == .Some(443u16)
+
+    let data: Url = Url.parse("data:text/plain,Hello?World#")?
+    assert data.cannot_be_a_base()
+    assert !data.is_special()
+    assert !data.has_authority()
+    assert data.scheme() == "data"
+    assert data.path() == "text/plain,Hello"
+    assert data.path_segments().is_none()
+    assert data.query() == .Some("World")
+    assert data.fragment() == .Some("")
+    assert data.host().is_none()
+    assert data.check_invariants()
+
+    let urn: Url = Url.parse("urn:isbn:0451450523")?
+    assert urn.cannot_be_a_base()
+    assert urn.path() == "isbn:0451450523"
+    assert urn.check_invariants()
+}
+
+test "url_join_and_make_relative" {
+    let base: Url = Url.parse("https://example.net/a/b/c.html")?
+    assert base.join("../d/e.png")?.as_str() == "https://example.net/a/d/e.png"
+    assert base.join("/root")?.as_str() == "https://example.net/root"
+    assert base.join("//other.org/x")?.as_str() == "https://other.org/x"
+    assert base.join("?q=1")?.as_str() == "https://example.net/a/b/c.html?q=1"
+    assert base.join("#top")?.as_str() == "https://example.net/a/b/c.html#top"
+    assert base.join("http://elsewhere.io/")?.as_str() == "http://elsewhere.io/"
+
+    // Inverse `make_relative`
+    let t1: Url = Url.parse("https://example.net/a/b/img.png")?
+    assert base.make_relative(t1) == .Some("img.png")
+    let t2: Url = Url.parse("https://example.net/a/d/c.png")?
+    assert base.make_relative(t2) == .Some("../d/c.png")
+    let t3: Url = Url.parse("https://example.net/a/b/c.html?e=f#g")?
+    assert base.make_relative(t3) == .Some("?e=f#g")
+    let diff_host: Url = Url.parse("https://other.net/a/b/c.html")?
+    assert base.make_relative(diff_host) == .None
+
+    // Relative parse without base or with cannot-be-a-base base fails
+    let no_base: Result<Url, ParseError> = try Url.parse("../main.css")
+    assert no_base == .Err(.RelativeUrlWithoutBase)
+    let mailto: Url = Url.parse("mailto:user@example.com")?
+    let bad_rel: Result<Url, ParseError> = try mailto.join("other")
+    assert bad_rel == .Err(.RelativeUrlWithCannotBeABaseBase)
+}
+
+test "url_mutators_and_invariants" {
+    let u: Url = Url.parse("https://example.com/old/path?a=1#frag")?
+
+    u.set_scheme("http")?
+    assert u.as_str() == "http://example.com/old/path?a=1#frag"
+    assert u.check_invariants()
+
+    u.set_username("bob")?
+    assert u.as_str() == "http://bob@example.com/old/path?a=1#frag"
+    assert u.check_invariants()
+
+    u.set_password(.Some("p@ss"))?
+    assert u.as_str() == "http://bob:p%40ss@example.com/old/path?a=1#frag"
+    assert u.check_invariants()
+
+    u.set_host(.Some("api.example.org"))?
+    assert u.as_str() == "http://bob:p%40ss@api.example.org/old/path?a=1#frag"
+    assert u.check_invariants()
+
+    u.set_port(.Some(8080u16))?
+    assert u.as_str() == "http://bob:p%40ss@api.example.org:8080/old/path?a=1#frag"
+    assert u.check_invariants()
+
+    // Setting default port elides it
+    u.set_port(.Some(80u16))?
+    assert u.as_str() == "http://bob:p%40ss@api.example.org/old/path?a=1#frag"
+    assert u.port() == .None
+    assert u.check_invariants()
+
+    u.set_path("/v2/items/new item")
+    assert u.as_str() == "http://bob:p%40ss@api.example.org/v2/items/new%20item?a=1#frag"
+    assert u.check_invariants()
+
+    let qp: QueryPairs = QueryPairs.new()
+    qp.append("k", "v 1")
+    u.set_query_pairs(qp)
+    assert u.as_str() == "http://bob:p%40ss@api.example.org/v2/items/new%20item?k=v+1#frag"
+    assert u.check_invariants()
+
+    u.set_fragment(.Some("end"))
+    assert u.as_str() == "http://bob:p%40ss@api.example.org/v2/items/new%20item?k=v+1#end"
+    assert u.check_invariants()
+
+    // Clear password, username, query, fragment
+    u.set_password(.None)?
+    assert u.as_str() == "http://bob@api.example.org/v2/items/new%20item?k=v+1#end"
+    u.set_username("")?
+    assert u.as_str() == "http://api.example.org/v2/items/new%20item?k=v+1#end"
+    u.set_query(.None)
+    u.set_fragment(.None)
+    assert u.as_str() == "http://api.example.org/v2/items/new%20item"
+    assert u.check_invariants()
+
+    // Direct IP setters
+    u.set_ip_host_v4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))?
+    assert u.as_str() == "http://10.0.0.1/v2/items/new%20item"
+    assert u.domain() == .None
+    assert u.check_invariants()
+
+    u.set_ip_host_v6(Ipv6Addr.new(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16))?
+    assert u.as_str() == "http://[::1]/v2/items/new%20item"
+    assert u.check_invariants()
+
+    // Non-special host removal
+    let custom: Url = Url.parse("foo://host.example/bar")?
+    custom.set_host(.None)?
+    assert custom.as_str() == "foo:/bar"
+    assert custom.check_invariants()
+
+    // Illegal mutations return errors without corrupting URL
+    let special_none: Result<(), ParseError> = try u.set_host(.None)
+    assert special_none == .Err(.EmptyHost)
+    let bad_scheme: Result<(), ParseError> = try u.set_scheme("custom")
+    assert bad_scheme == .Err(.InvalidScheme)
+
+    let mail: Url = Url.parse("mailto:a@b.com")?
+    let mail_host: Result<(), ParseError> = try mail.set_host(.Some("x.com"))
+    assert mail_host == .Err(.SetHostOnCannotBeABaseUrl)
+    let mail_port: Result<(), ParseError> = try mail.set_port(.Some(80u16))
+    assert mail_port == .Err(.CannotSetComponent)
+}
+
+test "url_traits_map_ordering_and_errors" {
+    let a: Url = Url.parse("https://a.example/")?
+    let b: Url = Url.parse("https://b.example/")?
+    let a2: Url = Url.parse("HTTPS://A.EXAMPLE:443")?
+    assert a == a2
+    assert a < b
+    assert "$a" == "https://a.example/"
+
+    let m: Map<Url, str> = Map.new()
+    m.insert(a.clone(), "first")
+    m.insert(b.clone(), "second")
+    assert m.get_view(a2) == .Some("first")
+
+    let owned: str = a.into_str()
+    assert owned == "https://a.example/"
+
+    assert !ParseError.EmptyHost.message().is_empty()
+    assert !ParseError.IdnaError.message().is_empty()
+    assert !SyntaxViolation.Backslash.description().is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_zero_alloc_getters(u: Url) -> bool {
+    u.as_str() == "https://alice:secret@example.com:8443/a/b/c?k=v#frag"
+        && u.scheme() == "https"
+        && u.protocol() == "https:"
+        && u.is_special()
+        && u.has_authority()
+        && !u.cannot_be_a_base()
+        && u.authority() == "alice:secret@example.com:8443"
+        && u.username() == "alice"
+        && u.password() == .Some("secret")
+        && u.has_host()
+        && u.host_str() == .Some("example.com")
+        && u.domain() == .Some("example.com")
+        && u.port() == .Some(8443u16)
+        && u.port_or_known_default() == .Some(8443u16)
+        && u.path() == "/a/b/c"
+        && u.query() == .Some("k=v")
+        && u.fragment() == .Some("frag")
+        && u.search() == "?k=v"
+        && u.hash() == "#frag"
+}
+
+test "url_getters_zero_heap_allocations" {
+    let u: Url = Url.parse("https://alice:secret@example.com:8443/a/b/c?k=v#frag")?
+    assert verify_zero_alloc_getters(u)
+}

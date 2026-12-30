@@ -1,0 +1,393 @@
+/// WHATWG `URLSearchParams` (`QueryPairs`) and `application/x-www-form-urlencoded`
+/// parsing and serialization.
+///
+/// Preserves insertion order across all mutations, supports multiple values per key,
+/// and implements WHATWG-compliant UTF-16 code-unit stable `sort()`.
+namespace whatwg_url
+
+/// A single decoded `(key, value)` query parameter pair.
+@derive(Eq, Ord, Hash, Show)
+pub struct QueryPair {
+    pub key: str
+    pub value: str
+}
+
+/// Constructs a `QueryPair`.
+@inline
+pub fn QueryPair.new(key: str, value: str) -> QueryPair {
+    QueryPair { key: key.clone(), value: value.clone() }
+}
+
+/// Ordered collection of decoded `(name, value)` query parameters following
+/// the WHATWG `URLSearchParams` and `application/x-www-form-urlencoded` specification.
+@derive(Eq, Show)
+pub struct QueryPairs {
+    priv pairs: Vec<QueryPair>
+}
+
+/// Creates an empty `QueryPairs`.
+@inline
+pub fn QueryPairs.new() -> QueryPairs {
+    QueryPairs { pairs: [] }
+}
+
+/// Constructs `QueryPairs` directly from a `Vec<QueryPair>`.
+@inline
+pub fn QueryPairs.from_pairs(move pairs: Vec<QueryPair>) -> QueryPairs {
+    QueryPairs { pairs: move pairs }
+}
+
+/// Parses raw `application/x-www-form-urlencoded` bytes into a `Vec<QueryPair>`
+/// without stripping any leading `?` (matches `form_urlencoded::parse`).
+pub fn form_urlencoded_parse(input: [u8]) -> Vec<QueryPair> {
+    let pairs: Vec<QueryPair> = []
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        // Find next `&`
+        let seq_end: u64 = pos
+        while seq_end < n && input[seq_end] != '&' {
+            seq_end += 1u64
+        }
+        if seq_end > pos {
+            // Find first `=` inside `pos..seq_end`
+            let eq_pos: u64 = pos
+            while eq_pos < seq_end && input[eq_pos] != '=' {
+                eq_pos += 1u64
+            }
+            let key: str = form_urldecode_bytes(input[pos..eq_pos])
+            let value: str = if eq_pos < seq_end {
+                form_urldecode_bytes(input[(eq_pos + 1u64)..seq_end])
+            } else {
+                ""
+            }
+            pairs.push(QueryPair { key: move key, value: move value })
+        }
+        pos = if seq_end < n { seq_end + 1u64 } else { n }
+    }
+    pairs
+}
+
+/// Serializes a slice of `QueryPair` values in `application/x-www-form-urlencoded` format.
+pub fn form_urlencoded_serialize(pairs: [QueryPair]) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(pairs.len() * 16u64)
+    for i in 0u64..pairs.len() {
+        if i > 0u64 {
+            out.push_byte('&')
+        }
+        let kb: [u8] = pairs[i].key
+        let vb: [u8] = pairs[i].value
+        form_urlencode_into(kb, mut out)
+        out.push_byte('=')
+        form_urlencode_into(vb, mut out)
+    }
+    out.finish()
+}
+
+/// Parses a query string per WHATWG `URLSearchParams`: strips a single optional leading `?`,
+/// then decodes `application/x-www-form-urlencoded` pairs.
+pub fn QueryPairs.parse(input: str) -> QueryPairs {
+    let bytes: [u8] = input
+    let slice: [u8] = if bytes.len() > 0u64 && bytes[0u64] == '?' {
+        bytes[1u64..bytes.len()]
+    } else {
+        bytes
+    }
+    QueryPairs { pairs: form_urlencoded_parse(slice) }
+}
+
+/// Parses raw `application/x-www-form-urlencoded` bytes without stripping a leading `?`.
+pub fn QueryPairs.parse_raw(input: [u8]) -> QueryPairs {
+    QueryPairs { pairs: form_urlencoded_parse(input) }
+}
+
+/// Number of `(name, value)` entries.
+@inline
+pub fn QueryPairs.len(q: QueryPairs) -> u64 {
+    q.pairs.len()
+}
+
+/// Alias for `len()`, matching WHATWG `URLSearchParams.size`.
+@inline
+pub fn QueryPairs.size(q: QueryPairs) -> u64 {
+    q.pairs.len()
+}
+
+/// Returns `true` if there are no query parameters.
+@inline
+pub fn QueryPairs.is_empty(q: QueryPairs) -> bool {
+    q.pairs.is_empty()
+}
+
+/// Returns a zero-copy view of the first value associated with `name`, or `.None`.
+pub fn QueryPairs.get_view(q: QueryPairs, name: str) -> Option<view str> {
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name {
+            return .Some(q.pairs[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns the first value associated with `name`, or `.None`.
+pub fn QueryPairs.get(q: QueryPairs, name: str) -> Option<str> {
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name {
+            return .Some(q.pairs[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all values associated with `name`, in insertion order.
+pub fn QueryPairs.get_all(q: QueryPairs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name {
+            out.push(q.pairs[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if at least one parameter has key `name`.
+pub fn QueryPairs.has(q: QueryPairs, name: str) -> bool {
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if an entry with both `name` and `value` exists (WHATWG `has(name, value)`).
+pub fn QueryPairs.has_value(q: QueryPairs, name: str, value: str) -> bool {
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name && q.pairs[i].value == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends a new `(name, value)` entry to the end of the list.
+pub fn QueryPairs.append(mut q: QueryPairs, name: str, value: str) {
+    q.pairs.push(QueryPair { key: name.clone(), value: value.clone() })
+}
+
+/// Sets the value for `name`: updates the first matching entry in place and removes
+/// any subsequent entries with the same `name`, or appends `(name, value)` if absent.
+pub fn QueryPairs.set(mut q: QueryPairs, name: str, value: str) {
+    let found: bool = false
+    let next: Vec<QueryPair> = Vec.with_capacity<QueryPair>(q.pairs.len() + 1u64)
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key == name {
+            if !found {
+                next.push(QueryPair { key: name.clone(), value: value.clone() })
+                found = true
+            }
+        } else {
+            next.push(q.pairs[i].clone())
+        }
+    }
+    if !found {
+        next.push(QueryPair { key: name.clone(), value: value.clone() })
+    }
+    q.pairs = move next
+}
+
+/// Deletes all entries whose key equals `name`.
+pub fn QueryPairs.delete(mut q: QueryPairs, name: str) {
+    let next: Vec<QueryPair> = Vec.with_capacity<QueryPair>(q.pairs.len())
+    for i in 0u64..q.pairs.len() {
+        if q.pairs[i].key != name {
+            next.push(q.pairs[i].clone())
+        }
+    }
+    q.pairs = move next
+}
+
+/// Deletes all entries whose key equals `name` AND value equals `value`
+/// (WHATWG `URLSearchParams.delete(name, value)`).
+pub fn QueryPairs.delete_value(mut q: QueryPairs, name: str, value: str) {
+    let next: Vec<QueryPair> = Vec.with_capacity<QueryPair>(q.pairs.len())
+    for i in 0u64..q.pairs.len() {
+        if !(q.pairs[i].key == name && q.pairs[i].value == value) {
+            next.push(q.pairs[i].clone())
+        }
+    }
+    q.pairs = move next
+}
+
+/// Removes all entries.
+@inline
+pub fn QueryPairs.clear(mut q: QueryPairs) {
+    q.pairs.clear()
+}
+
+/// Compares two UTF-8 strings by UTF-16 code unit order per WHATWG `URLSearchParams.sort()`.
+///
+/// Supplementary scalars (`>= 0x10000`) encode as surrogate pairs (`0xD800..=0xDBFF`),
+/// so they sort BEFORE BMP scalars `>= 0xE000`.
+priv fn cmp_utf16_code_units(a: str, b: str) -> Ordering {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    let pending_a: u32 = 0u32
+    let pending_b: u32 = 0u32
+    loop {
+        let ua: u32 = if pending_a != 0u32 {
+            let v: u32 = pending_a
+            pending_a = 0u32
+            v
+        } else if pa < alen {
+            let dec: std.text.Decoded = std.text.decode_char(a, pa)
+            pa += dec.len
+            let cp: u32 = dec.c
+            if cp >= 0x10000u32 {
+                let adj: u32 = cp - 0x10000u32
+                pending_a = 0xDC00u32 | (adj & 0x3FFu32)
+                0xD800u32 | (adj >> 10u32)
+            } else {
+                cp
+            }
+        } else {
+            0x1_0000u32 // sentinel: end of string
+        }
+
+        let ub: u32 = if pending_b != 0u32 {
+            let v: u32 = pending_b
+            pending_b = 0u32
+            v
+        } else if pb < blen {
+            let dec: std.text.Decoded = std.text.decode_char(b, pb)
+            pb += dec.len
+            let cp: u32 = dec.c
+            if cp >= 0x10000u32 {
+                let adj: u32 = cp - 0x10000u32
+                pending_b = 0xDC00u32 | (adj & 0x3FFu32)
+                0xD800u32 | (adj >> 10u32)
+            } else {
+                cp
+            }
+        } else {
+            0x1_0000u32 // sentinel: end of string
+        }
+
+        if ua == 0x1_0000u32 && ub == 0x1_0000u32 {
+            return Ordering.Equal
+        }
+        if ua == 0x1_0000u32 {
+            return Ordering.Less
+        }
+        if ub == 0x1_0000u32 {
+            return Ordering.Greater
+        }
+        if ua < ub {
+            return Ordering.Less
+        }
+        if ua > ub {
+            return Ordering.Greater
+        }
+    }
+}
+
+/// Stable bottom-up merge sort on `pairs` by key using WHATWG UTF-16 code unit order.
+pub fn QueryPairs.sort(mut q: QueryPairs) {
+    let n: u64 = q.pairs.len()
+    if n <= 1u64 {
+        return
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let next: Vec<QueryPair> = Vec.with_capacity<QueryPair>(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            while i < mid && j < right {
+                match cmp_utf16_code_units(q.pairs[i].key, q.pairs[j].key) {
+                    Ordering.Greater => {
+                        next.push(q.pairs[j].clone())
+                        j += 1u64
+                    }
+                    _ => {
+                        // Preserve relative order on Equal (stable sort)
+                        next.push(q.pairs[i].clone())
+                        i += 1u64
+                    }
+                }
+            }
+            while i < mid {
+                next.push(q.pairs[i].clone())
+                i += 1u64
+            }
+            while j < right {
+                next.push(q.pairs[j].clone())
+                j += 1u64
+            }
+            left = right
+        }
+        q.pairs = move next
+        width *= 2u64
+    }
+}
+
+/// Returns a borrowed slice view of all `(key, value)` pairs in order.
+@inline
+pub fn QueryPairs.pairs_view(q: QueryPairs) -> [QueryPair] {
+    q.pairs.view_of()
+}
+
+/// Returns a cloned `Vec<QueryPair>` of all entries in order.
+@inline
+pub fn QueryPairs.entries(q: QueryPairs) -> Vec<QueryPair> {
+    q.pairs.clone()
+}
+
+/// Returns all parameter keys in insertion order.
+pub fn QueryPairs.keys(q: QueryPairs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(q.pairs.len())
+    for i in 0u64..q.pairs.len() {
+        out.push(q.pairs[i].key.clone())
+    }
+    out
+}
+
+/// Returns all parameter values in insertion order.
+pub fn QueryPairs.values(q: QueryPairs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(q.pairs.len())
+    for i in 0u64..q.pairs.len() {
+        out.push(q.pairs[i].value.clone())
+    }
+    out
+}
+
+/// Visits every `(key, value)` pair in order without cloning.
+pub fn QueryPairs.for_each(q: QueryPairs, f: (str, str) -> () fails E) fails E {
+    for i in 0u64..q.pairs.len() {
+        f(q.pairs[i].key, q.pairs[i].value)?
+    }
+}
+
+/// Appends the `application/x-www-form-urlencoded` serialization to `out`.
+pub fn QueryPairs.write_into(q: QueryPairs, mut out: std.text.Builder) {
+    for i in 0u64..q.pairs.len() {
+        if i > 0u64 {
+            out.push_byte('&')
+        }
+        let kb: [u8] = q.pairs[i].key
+        let vb: [u8] = q.pairs[i].value
+        form_urlencode_into(kb, mut out)
+        out.push_byte('=')
+        form_urlencode_into(vb, mut out)
+    }
+}
+
+/// Serializes all entries in `application/x-www-form-urlencoded` format (without leading `?`).
+pub fn QueryPairs.to_string(q: QueryPairs) -> str {
+    form_urlencoded_serialize(q.pairs.view_of())
+}

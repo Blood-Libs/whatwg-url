@@ -1,0 +1,615 @@
+/// WHATWG URL host parsing and canonical serialization:
+/// IPv4 (decimal, hex `0x`, octal `0`, 1–4 shorthand parts),
+/// IPv6 (with `::` compression, embedded IPv4, and canonical RFC 5952 serialization),
+/// IDNA/Punycode domains, and non-special opaque hosts.
+namespace whatwg_url
+
+/// A 32-bit IPv4 address stored compactly in network byte order (`a.b.c.d`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ipv4Addr {
+    priv bits: u32
+}
+
+/// Constructs an `Ipv4Addr` from four octets `a.b.c.d`.
+@inline
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    let bits: u32 = (a.to_u32() << 24u32)
+        | (b.to_u32() << 16u32)
+        | (c.to_u32() << 8u32)
+        | d.to_u32()
+    Ipv4Addr { bits }
+}
+
+/// Constructs an `Ipv4Addr` from a host-order `u32`.
+@inline
+pub fn Ipv4Addr.from_u32(bits: u32) -> Ipv4Addr {
+    Ipv4Addr { bits }
+}
+
+/// Returns the address as a `u32` (`(a << 24) | (b << 16) | (c << 8) | d`).
+@inline
+pub fn Ipv4Addr.to_u32(ip: Ipv4Addr) -> u32 {
+    ip.bits
+}
+
+/// Returns the four octets `[a, b, c, d]`.
+@inline
+pub fn Ipv4Addr.octets(ip: Ipv4Addr) -> [u8; 4] {
+    [
+        ((ip.bits >> 24u32) & 0xffu32).to_u8(),
+        ((ip.bits >> 16u32) & 0xffu32).to_u8(),
+        ((ip.bits >> 8u32) & 0xffu32).to_u8(),
+        (ip.bits & 0xffu32).to_u8(),
+    ]
+}
+
+/// Appends the canonical dotted-decimal IPv4 serialization (e.g. `"192.0.2.1"`) to `out`.
+pub fn Ipv4Addr.write_into(ip: Ipv4Addr, mut out: std.text.Builder) {
+    let o: [u8; 4] = ip.octets()
+    out.push_u64(o[0u64].to_u64())
+    out.push_byte('.')
+    out.push_u64(o[1u64].to_u64())
+    out.push_byte('.')
+    out.push_u64(o[2u64].to_u64())
+    out.push_byte('.')
+    out.push_u64(o[3u64].to_u64())
+}
+
+/// Returns the canonical dotted-decimal IPv4 string.
+pub fn Ipv4Addr.to_str(ip: Ipv4Addr) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(15u64)
+    ip.write_into(mut out)
+    out.finish()
+}
+
+impl std.Show for Ipv4Addr {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+/// A 128-bit IPv6 address stored as eight 16-bit segments.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ipv6Addr {
+    pub s0: u16
+    pub s1: u16
+    pub s2: u16
+    pub s3: u16
+    pub s4: u16
+    pub s5: u16
+    pub s6: u16
+    pub s7: u16
+}
+
+/// Constructs an `Ipv6Addr` from eight 16-bit segments.
+@inline
+pub fn Ipv6Addr.new(
+    s0: u16, s1: u16, s2: u16, s3: u16,
+    s4: u16, s5: u16, s6: u16, s7: u16
+) -> Ipv6Addr {
+    Ipv6Addr { s0, s1, s2, s3, s4, s5, s6, s7 }
+}
+
+/// Returns the eight 16-bit segments as `[u16; 8]`.
+@inline
+pub fn Ipv6Addr.segments(ip: Ipv6Addr) -> [u16; 8] {
+    [ip.s0, ip.s1, ip.s2, ip.s3, ip.s4, ip.s5, ip.s6, ip.s7]
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn push_u16_hex_lower(mut out: std.text.Builder, v: u16) {
+    if v == 0u16 {
+        out.push_byte('0')
+        return
+    }
+    let started: bool = false
+    let shift: u16 = 12u16
+    loop {
+        let nib: u64 = ((v >> shift) & 0x0fu16).to_u64()
+        if nib != 0u64 || started {
+            out.push_byte(HEX_LOWER[nib])
+            started = true
+        }
+        if shift == 0u16 {
+            break
+        }
+        shift -= 4u16
+    }
+}
+
+/// Finds the `(start, end)` indices of the longest sequence of consecutive zero segments
+/// of length `>= 2` per WHATWG §3.7 / RFC 5952. Returns `(8, 8)` if none exists.
+priv fn longest_zero_sequence(segs: [u16; 8]) -> (u64, u64) {
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 8u64
+    for i in 0u64..8u64 {
+        if segs[i] == 0u16 {
+            if cur_start == 8u64 {
+                cur_start = i
+            }
+        } else if cur_start < 8u64 {
+            let cur_len: u64 = i - cur_start
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+            cur_start = 8u64
+        }
+    }
+    if cur_start < 8u64 {
+        let cur_len: u64 = 8u64 - cur_start
+        if cur_len > best_len {
+            best_start = cur_start
+            best_len = cur_len
+        }
+    }
+    if best_len < 2u64 {
+        (8u64, 8u64)
+    } else {
+        (best_start, best_start + best_len)
+    }
+}
+
+/// Appends the canonical WHATWG / RFC 5952 IPv6 serialization (without brackets) to `out`.
+pub fn Ipv6Addr.write_into(ip: Ipv6Addr, mut out: std.text.Builder) {
+    let segs: [u16; 8] = ip.segments()
+    let (compress_start, compress_end): (u64, u64) = longest_zero_sequence(segs)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i == compress_start {
+            out.push_byte(':')
+            if i == 0u64 {
+                out.push_byte(':')
+            }
+            if compress_end < 8u64 {
+                i = compress_end
+            } else {
+                break
+            }
+        }
+        push_u16_hex_lower(mut out, segs[i])
+        if i < 7u64 {
+            out.push_byte(':')
+        }
+        i += 1u64
+    }
+}
+
+/// Returns the canonical WHATWG / RFC 5952 IPv6 string (without brackets).
+pub fn Ipv6Addr.to_str(ip: Ipv6Addr) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(39u64)
+    ip.write_into(mut out)
+    out.finish()
+}
+
+impl std.Show for Ipv6Addr {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+/// The parsed host of a URL: a domain/opaque host string, an IPv4 address, or an IPv6 address.
+@derive(Eq, Ord, Hash)
+pub enum Host {
+    /// A DNS domain (ASCII/Punycode for special URLs) or opaque host (percent-encoded for non-special URLs).
+    Domain(str)
+    /// An IPv4 address.
+    Ipv4(Ipv4Addr)
+    /// An IPv6 address (serialized between `[` and `]`).
+    Ipv6(Ipv6Addr)
+}
+
+/// Compact internal host tag stored inside `Url` (zero string duplication for domains).
+@derive(Copy, Eq, Show)
+priv enum HostInternal {
+    None
+    Domain
+    Ipv4(Ipv4Addr)
+    Ipv6(Ipv6Addr)
+}
+
+priv fn host_to_internal(h: Host) -> HostInternal {
+    match h {
+        .Domain(s) => if s.is_empty() { .None } else { .Domain }
+        .Ipv4(ip) => .Ipv4(ip)
+        .Ipv6(ip) => .Ipv6(ip)
+    }
+}
+
+/// Appends the serialized WHATWG host representation to `out` (wrapping IPv6 in `[...]`).
+pub fn Host.write_into(h: Host, mut out: std.text.Builder) {
+    match h {
+        .Domain(d) => out.push_str(d)
+        .Ipv4(ip) => ip.write_into(mut out)
+        .Ipv6(ip) => {
+            out.push_byte('[')
+            ip.write_into(mut out)
+            out.push_byte(']')
+        }
+    }
+}
+
+/// Returns the canonical serialized WHATWG host string (with `[...]` for IPv6).
+pub fn Host.to_str(h: Host) -> str {
+    match h {
+        .Domain(d) => d.clone()
+        .Ipv4(ip) => ip.to_str()
+        .Ipv6(ip) => {
+            let out: std.text.Builder = std.text.Builder.with_capacity(41u64)
+            out.push_byte('[')
+            ip.write_into(mut out)
+            out.push_byte(']')
+            out.finish()
+        }
+    }
+}
+
+impl std.Show for Host {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+/// Result of parsing a single WHATWG IPv4 number segment.
+@derive(Copy, Eq)
+priv enum Ipv4Number {
+    Value(u32)
+    Overflow
+    Invalid
+}
+
+/// WHATWG §3.4 IPv4 number parser (supports decimal, `0` octal, `0x`/`0X` hex).
+priv fn parse_ipv4_number(bytes: [u8], start: u64, end: u64) -> Ipv4Number {
+    if start >= end {
+        return .Invalid
+    }
+    let pos: u64 = start
+    let radix: u64 = 10u64
+    let len: u64 = end - start
+    if len >= 2u64 && bytes[pos] == '0' && (bytes[pos + 1u64] == 'x' || bytes[pos + 1u64] == 'X') {
+        pos += 2u64
+        radix = 16u64
+    } else if len >= 2u64 && bytes[pos] == '0' {
+        pos += 1u64
+        radix = 8u64
+    }
+    if pos == end {
+        return .Value(0u32)
+    }
+
+    let val: u64 = 0u64
+    let overflowed: bool = false
+    while pos < end {
+        let b: u8 = bytes[pos]
+        let digit_opt: Option<u64> = if radix == 8u64 {
+            if b >= '0' && b <= '7' { .Some((b - '0').to_u64()) } else { .None }
+        } else if radix == 10u64 {
+            if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None }
+        } else {
+            match hex_digit_value(b) {
+                .Some(d) => .Some(d.to_u64())
+                .None => .None
+            }
+        }
+        let .Some(digit) = digit_opt else {
+            return .Invalid
+        }
+        if !overflowed {
+            val = val * radix + digit
+            if val > 0xffff_ffffu64 {
+                overflowed = true
+            }
+        }
+        pos += 1u64
+    }
+    if overflowed {
+        .Overflow
+    } else {
+        .Value(val.to_u32())
+    }
+}
+
+/// WHATWG §3.5 "ends in a number" checker.
+priv fn ends_in_a_number(input: str) -> bool {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    // Find last segment, ignoring a single trailing empty segment after a trailing `.`
+    let end: u64 = n
+    if bytes[end - 1u64] == '.' {
+        if end == 1u64 {
+            return false
+        }
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && bytes[start - 1u64] != '.' {
+        start -= 1u64
+    }
+    if start == end {
+        return false
+    }
+    // Fast check: all ASCII digits
+    let all_digits: bool = for i in start..end {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        return true
+    }
+    match parse_ipv4_number(bytes, start, end) {
+        .Value(_) | .Overflow => true
+        .Invalid => false
+    }
+}
+
+/// Parses a WHATWG IPv4 address (1–4 dot-separated parts, optional single trailing dot,
+/// decimal/octal/hex parts).
+pub fn parse_ipv4(input: str) -> Ipv4Addr fails { ParseError } {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail ParseError.InvalidIpv4Address
+    }
+
+    // Collect (start, end) ranges of dot-separated parts
+    let starts: Vec<u64> = Vec.with_capacity<u64>(5u64)
+    let ends: Vec<u64> = Vec.with_capacity<u64>(5u64)
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        if bytes[i] == '.' {
+            starts.push(seg_start)
+            ends.push(i)
+            seg_start = i + 1u64
+        }
+    }
+    starts.push(seg_start)
+    ends.push(n)
+
+    let count: u64 = starts.len()
+    if count > 0u64 && starts[count - 1u64] == ends[count - 1u64] {
+        if count > 1u64 {
+            count -= 1u64
+        } else {
+            fail ParseError.InvalidIpv4Address
+        }
+    }
+    if count == 0u64 || count > 4u64 {
+        fail ParseError.InvalidIpv4Address
+    }
+
+    let numbers: Vec<u64> = Vec.with_capacity<u64>(count)
+    for k in 0u64..count {
+        match parse_ipv4_number(bytes, starts[k], ends[k]) {
+            .Value(v) => numbers.push(v.to_u64())
+            .Overflow | .Invalid => fail ParseError.InvalidIpv4Address
+        }
+    }
+
+    let last_idx: u64 = count - 1u64
+    let ipv4: u64 = numbers[last_idx]
+    let max_last: u64 = 0xffff_ffffu64 >> (8u64 * last_idx)
+    if ipv4 > max_last {
+        fail ParseError.InvalidIpv4Address
+    }
+    for k in 0u64..last_idx {
+        let part: u64 = numbers[k]
+        if part > 255u64 {
+            fail ParseError.InvalidIpv4Address
+        }
+        ipv4 += part << (8u64 * (3u64 - k))
+    }
+    Ipv4Addr.from_u32(ipv4.to_u32())
+}
+
+/// Parses a WHATWG IPv6 address (without surrounding `[` and `]` brackets),
+/// supporting `::` compression and embedded IPv4 addresses.
+pub fn parse_ipv6(input: str) -> Ipv6Addr fails { ParseError } {
+    let bytes: [u8] = input
+    let len: u64 = bytes.len()
+    if len < 2u64 {
+        fail ParseError.InvalidIpv6Address
+    }
+
+    let pieces: [u16; 8] = [0u16; 8]
+    let piece_ptr: u64 = 0u64
+    let compress: Option<u64> = .None
+    let i: u64 = 0u64
+    let is_ipv4: bool = false
+
+    if bytes[0u64] == ':' {
+        if bytes[1u64] != ':' {
+            fail ParseError.InvalidIpv6Address
+        }
+        i = 2u64
+        piece_ptr = 1u64
+        compress = .Some(1u64)
+    }
+
+    while i < len {
+        if piece_ptr == 8u64 {
+            fail ParseError.InvalidIpv6Address
+        }
+        if bytes[i] == ':' {
+            if compress.is_some() {
+                fail ParseError.InvalidIpv6Address
+            }
+            i += 1u64
+            piece_ptr += 1u64
+            compress = .Some(piece_ptr)
+            continue
+        }
+        let start: u64 = i
+        let limit: u64 = if start + 4u64 < len { start + 4u64 } else { len }
+        let value: u16 = 0u16
+        while i < limit {
+            if hex_digit_value(bytes[i]) is .Some(d) {
+                value = (value << 4u16) | d.to_u16()
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i < len {
+            let sep: u8 = bytes[i]
+            if sep == '.' {
+                if i == start {
+                    fail ParseError.InvalidIpv6Address
+                }
+                i = start
+                if piece_ptr > 6u64 {
+                    fail ParseError.InvalidIpv6Address
+                }
+                is_ipv4 = true
+            } else if sep == ':' {
+                i += 1u64
+                if i == len {
+                    fail ParseError.InvalidIpv6Address
+                }
+            } else {
+                fail ParseError.InvalidIpv6Address
+            }
+        }
+        if is_ipv4 {
+            break
+        }
+        pieces[piece_ptr] = value
+        piece_ptr += 1u64
+    }
+
+    if is_ipv4 {
+        if piece_ptr > 6u64 {
+            fail ParseError.InvalidIpv6Address
+        }
+        let numbers_seen: u64 = 0u64
+        while i < len {
+            if numbers_seen > 0u64 {
+                if numbers_seen < 4u64 && bytes[i] == '.' {
+                    i += 1u64
+                } else {
+                    fail ParseError.InvalidIpv6Address
+                }
+            }
+            let ipv4_piece: Option<u16> = .None
+            while i < len {
+                let b: u8 = bytes[i]
+                if b < '0' || b > '9' {
+                    break
+                }
+                let digit: u16 = (b - '0').to_u16()
+                match ipv4_piece {
+                    .None => ipv4_piece = .Some(digit)
+                    .Some(0u16) => fail ParseError.InvalidIpv6Address // No leading zeros
+                    .Some(v) => {
+                        let next_v: u16 = v * 10u16 + digit
+                        if next_v > 255u16 {
+                            fail ParseError.InvalidIpv6Address
+                        }
+                        ipv4_piece = .Some(next_v)
+                    }
+                }
+                i += 1u64
+            }
+            let .Some(octet) = ipv4_piece else {
+                fail ParseError.InvalidIpv6Address
+            }
+            pieces[piece_ptr] = (pieces[piece_ptr] << 8u16) | octet
+            numbers_seen += 1u64
+            if numbers_seen == 2u64 || numbers_seen == 4u64 {
+                piece_ptr += 1u64
+            }
+        }
+        if numbers_seen != 4u64 {
+            fail ParseError.InvalidIpv6Address
+        }
+    }
+
+    if i < len {
+        fail ParseError.InvalidIpv6Address
+    }
+
+    match compress {
+        .Some(cptr) => {
+            let swaps: u64 = piece_ptr - cptr
+            let dst: u64 = 7u64
+            while swaps > 0u64 {
+                let src: u64 = cptr + swaps - 1u64
+                let tmp: u16 = pieces[dst]
+                pieces[dst] = pieces[src]
+                pieces[src] = tmp
+                swaps -= 1u64
+                dst -= 1u64
+            }
+        }
+        .None => {
+            if piece_ptr != 8u64 {
+                fail ParseError.InvalidIpv6Address
+            }
+        }
+    }
+
+    Ipv6Addr.new(
+        pieces[0u64], pieces[1u64], pieces[2u64], pieces[3u64],
+        pieces[4u64], pieces[5u64], pieces[6u64], pieces[7u64]
+    )
+}
+
+/// Parses a host for a special URL: either an IPv6 literal in `[...]`, an IPv4 address,
+/// or an IDNA/Punycode domain name (`https://url.spec.whatwg.org/#host-parsing`).
+pub fn Host.parse(input: str) -> Host fails { ParseError } {
+    if input.starts_with("[") {
+        if !input.ends_with("]") {
+            fail ParseError.InvalidIpv6Address
+        }
+        let inner: view str = input[1u64..input.len() - 1u64]
+        return Host.Ipv6(parse_ipv6(inner)?)
+    }
+    let decoded: str = percent_decode_utf8_lossy(input)
+    let ascii: str = domain_to_ascii(decoded)?
+    if ascii.is_empty() {
+        fail ParseError.EmptyHost
+    }
+    if ends_in_a_number(ascii) {
+        return Host.Ipv4(parse_ipv4(ascii)?)
+    }
+    Host.Domain(move ascii)
+}
+
+/// Parses an opaque host for a non-special URL (`https://url.spec.whatwg.org/#concept-opaque-host-parser`).
+///
+/// Rejects empty input with `ParseError.EmptyHost` (matching `servo/rust-url` `Host::parse_opaque`).
+pub fn Host.parse_opaque(input: str) -> Host fails { ParseError } {
+    if input.is_empty() {
+        fail ParseError.EmptyHost
+    }
+    parse_opaque_host_internal(input)?
+}
+
+/// Internal opaque-host parser that permits empty string (for non-special `foo:///path` URLs).
+priv fn parse_opaque_host_internal(input: str) -> Host fails { ParseError } {
+    if input.starts_with("[") {
+        if !input.ends_with("]") {
+            fail ParseError.InvalidIpv6Address
+        }
+        let inner: view str = input[1u64..input.len() - 1u64]
+        return Host.Ipv6(parse_ipv6(inner)?)
+    }
+    let bytes: [u8] = input
+    for i in 0u64..bytes.len() {
+        if is_forbidden_host_byte(bytes[i]) {
+            fail ParseError.InvalidDomainCharacter
+        }
+    }
+    Host.Domain(utf8_percent_encode(input, CONTROLS))
+}

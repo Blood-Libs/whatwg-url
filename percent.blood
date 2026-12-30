@@ -1,0 +1,429 @@
+/// WHATWG URL percent-encoding sets and percent-encoding / percent-decoding primitives.
+///
+/// Mirrors the `percent-encoding` crate from `servo/rust-url` and implements every
+/// percent-encode set defined by the WHATWG URL Living Standard:
+/// `CONTROLS`, `FRAGMENT`, `QUERY`, `SPECIAL_QUERY`, `PATH`, `USERINFO`, `COMPONENT`,
+/// and `FORM_URLENCODED`.
+namespace whatwg_url
+
+/// A 128-bit ASCII bitset representing bytes to percent-encode.
+///
+/// Non-ASCII bytes (`>= 0x80`) are always percent-encoded regardless of the mask.
+@derive(Copy, Eq, Hash, Show)
+pub struct AsciiSet {
+    priv w0: u32
+    priv w1: u32
+    priv w2: u32
+    priv w3: u32
+}
+
+/// Empty ASCII set (still percent-encodes non-ASCII bytes `>= 0x80`).
+pub const ASCII_SET_EMPTY: AsciiSet = AsciiSet { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 }
+
+/// Returns the empty `AsciiSet`.
+@inline
+pub fn AsciiSet.empty() -> AsciiSet {
+    ASCII_SET_EMPTY
+}
+
+/// Returns `true` if ASCII byte `b` is in this set (non-ASCII bytes return `false`).
+@inline
+pub fn AsciiSet.contains(s: AsciiSet, b: u8) -> bool {
+    if b >= 128u8 {
+        return false
+    }
+    let idx: u32 = (b >> 5u8).to_u32()
+    let bit: u32 = 1u32 << (b & 31u8).to_u32()
+    let word: u32 = match idx {
+        0u32 => s.w0
+        1u32 => s.w1
+        2u32 => s.w2
+        _ => s.w3
+    }
+    (word & bit) != 0u32
+}
+
+/// Returns `true` if `b` should be percent-encoded under this set (either non-ASCII or in the set).
+@inline
+pub fn AsciiSet.should_percent_encode(s: AsciiSet, b: u8) -> bool {
+    b >= 128u8 || s.contains(b)
+}
+
+/// Returns a new `AsciiSet` with ASCII byte `b` added (non-ASCII bytes are a no-op).
+@inline
+pub fn AsciiSet.add(s: AsciiSet, b: u8) -> AsciiSet {
+    if b >= 128u8 {
+        return s
+    }
+    let idx: u32 = (b >> 5u8).to_u32()
+    let bit: u32 = 1u32 << (b & 31u8).to_u32()
+    match idx {
+        0u32 => AsciiSet { w0: s.w0 | bit, w1: s.w1, w2: s.w2, w3: s.w3 }
+        1u32 => AsciiSet { w0: s.w0, w1: s.w1 | bit, w2: s.w2, w3: s.w3 }
+        2u32 => AsciiSet { w0: s.w0, w1: s.w1, w2: s.w2 | bit, w3: s.w3 }
+        _ => AsciiSet { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3 | bit }
+    }
+}
+
+/// Returns a new `AsciiSet` with ASCII byte `b` removed (non-ASCII bytes are a no-op).
+@inline
+pub fn AsciiSet.remove(s: AsciiSet, b: u8) -> AsciiSet {
+    if b >= 128u8 {
+        return s
+    }
+    let idx: u32 = (b >> 5u8).to_u32()
+    let mask: u32 = ~(1u32 << (b & 31u8).to_u32())
+    match idx {
+        0u32 => AsciiSet { w0: s.w0 & mask, w1: s.w1, w2: s.w2, w3: s.w3 }
+        1u32 => AsciiSet { w0: s.w0, w1: s.w1 & mask, w2: s.w2, w3: s.w3 }
+        2u32 => AsciiSet { w0: s.w0, w1: s.w1, w2: s.w2 & mask, w3: s.w3 }
+        _ => AsciiSet { w0: s.w0, w1: s.w1, w2: s.w2, w3: s.w3 & mask }
+    }
+}
+
+/// Returns the union of two `AsciiSet`s.
+@inline
+pub fn AsciiSet.union(a: AsciiSet, b: AsciiSet) -> AsciiSet {
+    AsciiSet {
+        w0: a.w0 | b.w0
+        w1: a.w1 | b.w1
+        w2: a.w2 | b.w2
+        w3: a.w3 | b.w3
+    }
+}
+
+/// Returns the complement of this `AsciiSet` over ASCII `0x00..=0x7F`.
+@inline
+pub fn AsciiSet.complement(s: AsciiSet) -> AsciiSet {
+    AsciiSet {
+        w0: ~s.w0
+        w1: ~s.w1
+        w2: ~s.w2
+        w3: ~s.w3
+    }
+}
+
+priv fn build_controls_set() -> AsciiSet {
+    // 0x00..=0x1F (all 32 bits in w0) and 0x7F (bit 31 in w3)
+    AsciiSet { w0: 0xffff_ffffu32, w1: 0u32, w2: 0u32, w3: 1u32 << 31u32 }
+}
+
+priv fn build_fragment_set() -> AsciiSet {
+    build_controls_set()
+        .add(' ')
+        .add('"')
+        .add('<')
+        .add('>')
+        .add('`')
+}
+
+priv fn build_query_set() -> AsciiSet {
+    build_controls_set()
+        .add(' ')
+        .add('"')
+        .add('#')
+        .add('<')
+        .add('>')
+}
+
+priv fn build_special_query_set() -> AsciiSet {
+    build_query_set().add('\'')
+}
+
+priv fn build_path_set() -> AsciiSet {
+    build_query_set()
+        .add('?')
+        .add('^')
+        .add('`')
+        .add('{')
+        .add('}')
+}
+
+priv fn build_userinfo_set() -> AsciiSet {
+    build_path_set()
+        .add('/')
+        .add(':')
+        .add(';')
+        .add('=')
+        .add('@')
+        .add('[')
+        .add('\\')
+        .add(']')
+        .add('|')
+}
+
+priv fn build_component_set() -> AsciiSet {
+    build_userinfo_set()
+        .add('$')
+        .add('%')
+        .add('&')
+        .add('+')
+        .add(',')
+}
+
+priv fn build_form_urlencoded_set() -> AsciiSet {
+    // Everything except `*`, `-`, `.`, `0-9`, `A-Z`, `_`, `a-z`.
+    // Note: in `application/x-www-form-urlencoded`, space `0x20` is serialized as `+`.
+    let keep: AsciiSet = ASCII_SET_EMPTY
+        .add('*')
+        .add('-')
+        .add('.')
+        .add('_')
+    let b: u8 = '0'
+    while b <= '9' {
+        keep = keep.add(b)
+        b += 1u8
+    }
+    let u: u8 = 'A'
+    while u <= 'Z' {
+        keep = keep.add(u)
+        u += 1u8
+    }
+    let l: u8 = 'a'
+    while l <= 'z' {
+        keep = keep.add(l)
+        l += 1u8
+    }
+    keep.complement()
+}
+
+/// WHATWG C0 control percent-encode set (`0x00..=0x1F`, `0x7F`, and non-ASCII).
+pub const CONTROLS: AsciiSet = build_controls_set()
+
+/// WHATWG fragment percent-encode set (`CONTROLS` + ` `, `"`, `<`, `>`, `` ` ``).
+pub const FRAGMENT: AsciiSet = build_fragment_set()
+
+/// WHATWG query percent-encode set (`CONTROLS` + ` `, `"`, `#`, `<`, `>`).
+pub const QUERY: AsciiSet = build_query_set()
+
+/// WHATWG special-query percent-encode set (`QUERY` + `'`).
+pub const SPECIAL_QUERY: AsciiSet = build_special_query_set()
+
+/// WHATWG path percent-encode set (`QUERY` + `?`, `^`, `` ` ``, `{`, `}`).
+pub const PATH: AsciiSet = build_path_set()
+
+/// WHATWG userinfo percent-encode set (`PATH` + `/`, `:`, `;`, `=`, `@`, `[`, `\`, `]`, `|`).
+pub const USERINFO: AsciiSet = build_userinfo_set()
+
+/// WHATWG component percent-encode set (`USERINFO` + `$`, `%`, `&`, `+`, `,`).
+pub const COMPONENT: AsciiSet = build_component_set()
+
+/// WHATWG `application/x-www-form-urlencoded` percent-encode set (all bytes except `*`, `-`, `.`, `0-9`, `A-Z`, `_`, `a-z`).
+pub const FORM_URLENCODED: AsciiSet = build_form_urlencoded_set()
+
+/// Path segment encode set for `PathSegments` mutation (`PATH` + `/`, `%`).
+pub const PATH_SEGMENT: AsciiSet = build_path_set().add('/').add('%')
+
+/// Special path segment encode set (`PATH_SEGMENT` + `\`).
+pub const SPECIAL_PATH_SEGMENT: AsciiSet = build_path_set().add('/').add('%').add('\\')
+
+/// Static uppercase hex digit table (`"0123456789ABCDEF"`).
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+/// Appends `%XX` (uppercase hex) for byte `b` into `out`.
+@inline
+pub fn push_percent_encoded_byte(mut out: std.text.Builder, b: u8) {
+    let hi: u64 = (b >> 4u8).to_u64()
+    let lo: u64 = (b & 0x0fu8).to_u64()
+    out.push_byte('%')
+    out.push_byte(HEX_UPPER[hi])
+    out.push_byte(HEX_UPPER[lo])
+}
+
+/// Returns the 3-byte uppercase percent-encoding of a single byte (e.g. `0x20` -> `"%20"`).
+pub fn percent_encode_byte(b: u8) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(3u64)
+    push_percent_encoded_byte(mut out, b)
+    out.finish()
+}
+
+/// Percent-encodes raw bytes `input` using `set` and appends the ASCII result to `out`.
+pub fn percent_encode_into(input: [u8], set: AsciiSet, mut out: std.text.Builder) {
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b: u8 = input[i]
+        if set.should_percent_encode(b) {
+            if i > run_start {
+                // Every byte in `run_start..i` is strictly ASCII (< 128), so valid UTF-8.
+                let j: u64 = run_start
+                while j < i {
+                    out.push_byte(input[j])
+                    j += 1u64
+                }
+            }
+            push_percent_encoded_byte(mut out, b)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < n {
+        let j: u64 = run_start
+        while j < n {
+            out.push_byte(input[j])
+            j += 1u64
+        }
+    }
+}
+
+/// Percent-encodes raw bytes `input` using `set`, returning an ASCII `str`.
+pub fn percent_encode(input: [u8], set: AsciiSet) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(input.len())
+    percent_encode_into(input, set, mut out)
+    out.finish()
+}
+
+/// Percent-encodes UTF-8 string `input` using `set` and appends the ASCII result to `out`.
+pub fn utf8_percent_encode_into(input: str, set: AsciiSet, mut out: std.text.Builder) {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if set.should_percent_encode(b) {
+            if i > run_start {
+                out.push_str_range(input, run_start, i - run_start)
+            }
+            push_percent_encoded_byte(mut out, b)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < n {
+        out.push_str_range(input, run_start, n - run_start)
+    }
+}
+
+/// Percent-encodes UTF-8 string `input` using `set`, returning an ASCII `str`.
+pub fn utf8_percent_encode(input: str, set: AsciiSet) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(input.len())
+    utf8_percent_encode_into(input, set, mut out)
+    out.finish()
+}
+
+/// Decodes a single ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`) to `0..=15`, or `.None`.
+@inline
+pub fn hex_digit_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decodes `input` bytes according to the WHATWG percent-decode algorithm.
+///
+/// Only `%XX` where both `X` are ASCII hex digits is decoded; malformed `%` sequences
+/// are copied verbatim.
+pub fn percent_decode(input: [u8]) -> Vec<u8> {
+    let n: u64 = input.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input[i]
+        if b == '%' && i + 2u64 < n {
+            if hex_digit_value(input[i + 1u64]) is .Some(hi) {
+                if hex_digit_value(input[i + 2u64]) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+/// Percent-decodes a UTF-8 `str` into raw bytes.
+pub fn percent_decode_str(input: str) -> Vec<u8> {
+    let bytes: [u8] = input
+    percent_decode(bytes)
+}
+
+/// Percent-decodes `input` and validates the resulting bytes as UTF-8.
+pub fn percent_decode_utf8(input: [u8]) -> str fails { std.Malformed } {
+    let decoded: Vec<u8> = percent_decode(input)
+    let view_bytes: [u8] = decoded.view_of()
+    std.text.from_utf8_slice(view_bytes)?
+}
+
+/// Percent-decodes `input` and converts the resulting bytes to UTF-8 lossily (replacing invalid sequences with `U+FFFD`).
+pub fn percent_decode_utf8_lossy(input: [u8]) -> str {
+    let decoded: Vec<u8> = percent_decode(input)
+    let out: std.text.Builder = std.text.Builder.with_capacity(decoded.len())
+    out.push_utf8_lossy(decoded.view_of())
+    out.finish()
+}
+
+/// Serializes raw bytes using the WHATWG `application/x-www-form-urlencoded` byte serializer
+/// (`0x20` -> `+`, `* - . 0-9 A-Z _ a-z` verbatim, everything else `%XX`) into `out`.
+pub fn form_urlencode_into(input: [u8], mut out: std.text.Builder) {
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input[i]
+        if b == ' ' {
+            out.push_byte('+')
+        } else if !FORM_URLENCODED.should_percent_encode(b) {
+            out.push_byte(b)
+        } else {
+            push_percent_encoded_byte(mut out, b)
+        }
+        i += 1u64
+    }
+}
+
+/// Serializes a string using the WHATWG `application/x-www-form-urlencoded` byte serializer.
+pub fn form_urlencode(input: str) -> str {
+    let bytes: [u8] = input
+    let out: std.text.Builder = std.text.Builder.with_capacity(bytes.len())
+    form_urlencode_into(bytes, mut out)
+    out.finish()
+}
+
+/// Decodes a single `application/x-www-form-urlencoded` component (`+` -> space, percent-decode, UTF-8 lossy).
+pub fn form_urldecode_bytes(input: [u8]) -> str {
+    let n: u64 = input.len()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input[i]
+        if b == '+' {
+            buf.push(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            if hex_digit_value(input[i + 1u64]) is .Some(hi) {
+                if hex_digit_value(input[i + 2u64]) is .Some(lo) {
+                    buf.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            buf.push(b)
+            i += 1u64
+        } else {
+            buf.push(b)
+            i += 1u64
+        }
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(buf.len())
+    out.push_utf8_lossy(buf.view_of())
+    out.finish()
+}
+
+/// Decodes an `application/x-www-form-urlencoded` string component (`+` -> space, percent-decode, UTF-8 lossy).
+pub fn form_urldecode(input: str) -> str {
+    let bytes: [u8] = input
+    form_urldecode_bytes(bytes)
+}

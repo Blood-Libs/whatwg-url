@@ -1,0 +1,11 @@
+/// `whatwg_url`: pure-Blood implementation of the WHATWG URL Living Standard,
+/// percent-encoding sets, `application/x-www-form-urlencoded` (`QueryPairs`),
+/// and IDNA / Punycode (RFC 3492 + UTS #46), inspired by `servo/rust-url`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native, VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "whatwg_url"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

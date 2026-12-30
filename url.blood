@@ -1,0 +1,1127 @@
+/// Flat-offset `Url` representation, zero-allocation getters, relative resolution,
+/// mutators, and WHATWG DOM quirks getters/setters.
+///
+/// Mirrors the compact flat storage layout of `servo/rust-url`: a single canonical
+/// `serialization: str` paired with `u32` byte offsets (`scheme_end`, `username_end`,
+/// `host_start`, `host_end`, `path_start`, `query_start`, `fragment_start`), giving
+/// zero-allocation `view str` getters and tiny per-URL memory footprint.
+namespace whatwg_url
+
+/// A parsed and canonically serialized WHATWG URL.
+pub struct Url {
+    priv serialization: str
+    priv scheme_end: u32
+    priv username_end: u32
+    priv host_start: u32
+    priv host_end: u32
+    priv host: HostInternal
+    priv port: Option<u16>
+    priv path_start: u32
+    priv query_start: Option<u32>
+    priv fragment_start: Option<u32>
+}
+
+impl std.Eq for Url {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.serialization == b.serialization
+    }
+}
+
+impl std.Ord for Url {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.serialization.cmp(b.serialization)
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+impl std.Hash for Url {
+    @inline
+    fn hash(v: Self) -> u64 {
+        std.hash.fnv1a(v.serialization)
+    }
+}
+
+impl std.Show for Url {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.serialization)
+    }
+}
+
+/// Parses an absolute URL string according to the WHATWG URL Living Standard.
+pub fn Url.parse(input: str) -> Url fails { ParseError } {
+    parse_url_with_optional_base(input, .None)?
+}
+
+/// Parses a URL string (absolute or relative) against `base` according to the WHATWG URL Standard.
+pub fn Url.parse_with_base(input: str, base: Url) -> Url fails { ParseError } {
+    parse_url_with_optional_base(input, .Some(base.clone()))?
+}
+
+/// Resolves `relative` against `base` (alias for `Url.parse_with_base(relative, base)`).
+@inline
+pub fn Url.join(base: Url, relative: str) -> Url fails { ParseError } {
+    parse_url_with_optional_base(relative, .Some(base.clone()))?
+}
+
+/// Returns the canonical serialized URL as a zero-copy `view str`.
+@inline
+pub fn Url.as_str(u: Url) -> view str {
+    u.serialization
+}
+
+/// Consumes `u` and returns its owned canonical serialization string with zero copy.
+@inline
+pub fn Url.into_str(move u: Url) -> str {
+    u.serialization
+}
+
+/// Returns the lowercased ASCII scheme without `:` as a zero-copy `view str`.
+@inline
+pub fn Url.scheme(u: Url) -> view str {
+    u.serialization[0u64..u.scheme_end.to_u64()]
+}
+
+/// Returns `true` if this URL has a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
+@inline
+pub fn Url.is_special(u: Url) -> bool {
+    SchemeType.from_scheme(u.scheme()).is_special()
+}
+
+/// Returns `true` if this URL has an authority (`scheme://...`).
+@inline
+pub fn Url.has_authority(u: Url) -> bool {
+    let se: u64 = u.scheme_end.to_u64()
+    u.serialization.len() >= se + 3u64
+        && u.serialization.byte(se) == ':'
+        && u.serialization.byte(se + 1u64) == '/'
+        && u.serialization.byte(se + 2u64) == '/'
+}
+
+/// Returns the authority (`userinfo@host:port`) as a zero-copy `view str`, or `""` if absent.
+pub fn Url.authority(u: Url) -> view str {
+    let after_sep: u64 = u.scheme_end.to_u64() + 3u64
+    if u.has_authority() && u.path_start.to_u64() > after_sep {
+        u.serialization[after_sep..u.path_start.to_u64()]
+    } else {
+        ""
+    }
+}
+
+/// Returns `true` if this URL has an opaque path (cannot be used as a base URL for relative resolution).
+@inline
+pub fn Url.cannot_be_a_base(u: Url) -> bool {
+    let after_colon: u64 = u.scheme_end.to_u64() + 1u64
+    !(after_colon < u.serialization.len() && u.serialization.byte(after_colon) == '/')
+}
+
+/// Returns the percent-encoded username as a zero-copy `view str` (or `""` if none).
+pub fn Url.username(u: Url) -> view str {
+    let start: u64 = u.scheme_end.to_u64() + 3u64
+    if u.has_authority() && u.username_end.to_u64() > start {
+        u.serialization[start..u.username_end.to_u64()]
+    } else {
+        ""
+    }
+}
+
+/// Returns the percent-encoded password as a zero-copy `Option<view str>`.
+pub fn Url.password(u: Url) -> Option<view str> {
+    let ue: u64 = u.username_end.to_u64()
+    let hs: u64 = u.host_start.to_u64()
+    if u.has_authority()
+        && ue < u.serialization.len()
+        && u.serialization.byte(ue) == ':'
+        && ue + 1u64 < hs
+    {
+        .Some(u.serialization[(ue + 1u64)..(hs - 1u64)])
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if this URL has a non-empty host.
+@inline
+pub fn Url.has_host(u: Url) -> bool {
+    !(u.host is .None)
+}
+
+/// Returns the canonical host string as a zero-copy `Option<view str>` (IPv6 includes `[...]`).
+pub fn Url.host_str(u: Url) -> Option<view str> {
+    if u.has_host() {
+        .Some(u.serialization[u.host_start.to_u64()..u.host_end.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the parsed `Host` (`Domain`, `Ipv4`, or `Ipv6`), or `.None` if absent.
+pub fn Url.host(u: Url) -> Option<Host> {
+    match u.host {
+        .None => .None
+        .Domain => .Some(Host.Domain(u.serialization[u.host_start.to_u64()..u.host_end.to_u64()].clone()))
+        .Ipv4(ip) => .Some(Host.Ipv4(ip))
+        .Ipv6(ip) => .Some(Host.Ipv6(ip))
+    }
+}
+
+/// Returns the domain name as a zero-copy `Option<view str>` if the host is a domain (not IPv4/IPv6).
+pub fn Url.domain(u: Url) -> Option<view str> {
+    match u.host {
+        .Domain => .Some(u.serialization[u.host_start.to_u64()..u.host_end.to_u64()])
+        _ => .None
+    }
+}
+
+/// Returns the explicit non-default port number, or `.None` if absent or equal to the default port.
+@inline
+pub fn Url.port(u: Url) -> Option<u16> {
+    u.port
+}
+
+/// Returns the explicit port number, or the known default port for `http`/`https`/`ws`/`wss`/`ftp`.
+@inline
+pub fn Url.port_or_known_default(u: Url) -> Option<u16> {
+    match u.port {
+        .Some(p) => .Some(p)
+        .None => default_port(u.scheme())
+    }
+}
+
+/// Returns the path component as a zero-copy `view str`.
+pub fn Url.path(u: Url) -> view str {
+    let ps: u64 = u.path_start.to_u64()
+    match u.query_start {
+        .Some(qs) => u.serialization[ps..qs.to_u64()]
+        .None => match u.fragment_start {
+            .Some(fs) => u.serialization[ps..fs.to_u64()]
+            .None => u.serialization[ps..u.serialization.len()]
+        }
+    }
+}
+
+/// Returns the `/` slash-separated path segments as zero-copy `view str`s,
+/// or `.None` for cannot-be-a-base URLs.
+pub fn Url.path_segments(u: Url) -> Option<Vec<view str>> {
+    let p: view str = u.path()
+    if p.is_empty() || p.byte(0u64) != '/' {
+        return .None
+    }
+    let out: Vec<view str> = []
+    let n: u64 = p.len()
+    let start: u64 = 1u64
+    let i: u64 = 1u64
+    while i < n {
+        if p.byte(i) == '/' {
+            let seg: view str = p[start..i]
+            out.push(move seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail: view str = p[start..n]
+    out.push(move tail)
+    .Some(move out)
+}
+
+/// Returns the query string (without `?`) as a zero-copy `Option<view str>`.
+pub fn Url.query(u: Url) -> Option<view str> {
+    match u.query_start {
+        .None => .None
+        .Some(qs) => {
+            let start: u64 = qs.to_u64() + 1u64
+            let end: u64 = match u.fragment_start {
+                .Some(fs) => fs.to_u64()
+                .None => u.serialization.len()
+            }
+            .Some(u.serialization[start..end])
+        }
+    }
+}
+
+/// Parses this URL's query string (if any) into `QueryPairs` (`application/x-www-form-urlencoded`).
+pub fn Url.query_pairs(u: Url) -> QueryPairs {
+    match u.query() {
+        .Some(q) => {
+            let bytes: [u8] = q
+            QueryPairs.parse_raw(bytes)
+        }
+        .None => QueryPairs.new()
+    }
+}
+
+/// Returns the fragment identifier (without `#`) as a zero-copy `Option<view str>`.
+pub fn Url.fragment(u: Url) -> Option<view str> {
+    match u.fragment_start {
+        .None => .None
+        .Some(fs) => .Some(u.serialization[(fs.to_u64() + 1u64)..u.serialization.len()])
+    }
+}
+
+/// Computes the WHATWG `Origin` of this URL.
+pub fn Url.origin(u: Url) -> Origin {
+    let scheme: view str = u.scheme()
+    if scheme == "blob" {
+        let inner_res: Result<Url, ParseError> = try Url.parse(u.path())
+        if move inner_res is .Ok(inner) {
+            let inner_scheme: view str = inner.scheme()
+            if inner_scheme == "http" || inner_scheme == "https" || inner_scheme == "file" {
+                return inner.origin()
+            }
+        }
+        return Origin.Opaque
+    }
+    if scheme == "ftp" || scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" {
+        if u.host() is .Some(h) {
+            if u.port_or_known_default() is .Some(p) {
+                return Origin.Tuple { scheme: scheme.to_owned(), host: move h, port: p }
+            }
+        }
+    }
+    Origin.Opaque
+}
+
+/// Creates a relative URL string from `base` to `target` if they share scheme, host, and port
+/// and `base` is not cannot-be-a-base (inverse of `Url.join`).
+pub fn Url.make_relative(base: Url, target: Url) -> Option<str> {
+    if base.cannot_be_a_base() {
+        return .None
+    }
+    if base.scheme() != target.scheme() || base.host() != target.host() || base.port() != target.port() {
+        return .None
+    }
+
+    let base_path_str: view str = base.path()
+    let target_path_str: view str = target.path()
+    let (bp, bf): (view str, view str) = split_path_dir_and_file(base_path_str)
+    let (tp, tf): (view str, view str) = split_path_dir_and_file(target_path_str)
+
+    let bsegs: Vec<view str> = split_slash_views(bp)
+    let tsegs: Vec<view str> = split_slash_views(tp)
+    let common: u64 = 0u64
+    while common < bsegs.len() && common < tsegs.len() && bsegs[common] == tsegs[common] {
+        common += 1u64
+    }
+
+    let out: std.text.Builder = std.text.Builder.with_capacity(target.serialization.len())
+    for i in common..bsegs.len() {
+        if bsegs[i].is_empty() {
+            break
+        }
+        if !out.is_empty() {
+            out.push_byte('/')
+        }
+        out.push_str("..")
+    }
+    for i in common..tsegs.len() {
+        if !out.is_empty() {
+            out.push_byte('/')
+        }
+        out.push_str(tsegs[i])
+    }
+    if !out.is_empty() || bf != tf {
+        if tf.is_empty() {
+            out.push_byte('/')
+        } else {
+            if !out.is_empty() {
+                out.push_byte('/')
+            }
+            out.push_str(tf)
+        }
+    }
+    if target.query() is .Some(q) {
+        out.push_byte('?')
+        out.push_str(q)
+    }
+    if target.fragment() is .Some(f) {
+        out.push_byte('#')
+        out.push_str(f)
+    }
+    .Some(out.finish())
+}
+
+priv fn split_path_dir_and_file(s: view str) -> (view str, view str) {
+    let idx: u64 = s.len()
+    let slash: u64 = 0u64
+    while idx > 0u64 {
+        idx -= 1u64
+        if s.byte(idx) == '/' {
+            slash = idx
+            break
+        }
+    }
+    let dir: view str = s[0u64..slash]
+    let file: view str = if slash < s.len() && s.byte(slash) == '/' {
+        s[(slash + 1u64)..s.len()]
+    } else {
+        ""
+    }
+    (dir, file)
+}
+
+priv fn split_slash_views(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == '/' {
+            let seg: view str = s[start..i]
+            out.push(move seg)
+            start = i + 1u64
+        }
+    }
+    let tail: view str = s[start..n]
+    out.push(move tail)
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Mutators (`set_scheme`, `set_username`, `set_password`, `set_host`, `set_port`,
+// `set_path`, `set_query`, `set_query_pairs`, `set_fragment`)
+// -----------------------------------------------------------------------------
+
+priv fn Url.take_fragment(mut u: Url) -> Option<str> {
+    match u.fragment_start {
+        .None => .None
+        .Some(fs) => {
+            let frag: str = u.serialization[(fs.to_u64() + 1u64)..u.serialization.len()].clone()
+            let kept: str = u.serialization[0u64..fs.to_u64()].clone()
+            u.serialization = move kept
+            u.fragment_start = .None
+            .Some(move frag)
+        }
+    }
+}
+
+priv fn Url.restore_fragment(mut u: Url, frag_opt: Option<str>) {
+    if frag_opt is .Some(frag) {
+        let fs: u32 = u.serialization.len().to_u32()
+        let out: std.text.Builder = std.text.Builder.from_str(u.serialization)
+        out.push_byte('#')
+        out.push_str(frag)
+        u.serialization = out.finish()
+        u.fragment_start = .Some(fs)
+    }
+}
+
+priv fn Url.take_after_path(mut u: Url) -> str {
+    let split_opt: Option<u32> = match u.query_start {
+        .Some(qs) => .Some(qs)
+        .None => u.fragment_start
+    }
+    match split_opt {
+        .None => ""
+        .Some(idx) => {
+            let after: str = u.serialization[idx.to_u64()..u.serialization.len()].clone()
+            let before: str = u.serialization[0u64..idx.to_u64()].clone()
+            u.serialization = move before
+            after
+        }
+    }
+}
+
+priv fn Url.restore_after_path(mut u: Url, old_after_pos: u32, after_path: str) {
+    let new_after_pos: u32 = u.serialization.len().to_u32()
+    if u.query_start is .Some(qs) {
+        u.query_start = .Some(qs - old_after_pos + new_after_pos)
+    }
+    if u.fragment_start is .Some(fs) {
+        u.fragment_start = .Some(fs - old_after_pos + new_after_pos)
+    }
+    if !after_path.is_empty() {
+        let out: std.text.Builder = std.text.Builder.from_str(u.serialization)
+        out.push_str(after_path)
+        u.serialization = out.finish()
+    }
+}
+
+/// Changes this URL's fragment identifier (`None` removes `#...`).
+pub fn Url.set_fragment(mut u: Url, fragment: Option<str>) {
+    if u.fragment_start is .Some(fs) {
+        u.serialization = u.serialization[0u64..fs.to_u64()].clone()
+        u.fragment_start = .None
+    }
+    if fragment is .Some(input) {
+        let fs: u32 = u.serialization.len().to_u32()
+        let p: Parser = parser_from_str(u.serialization, .Setter)
+        p.serialization.push_byte('#')
+        parser_parse_fragment(mut p, input, cursor_new_no_trim(input))
+        u.serialization = p.serialization.finish()
+        u.fragment_start = .Some(fs)
+    }
+}
+
+/// Changes this URL's query string (`None` removes `?...`).
+pub fn Url.set_query(mut u: Url, query: Option<str>) {
+    let frag: Option<str> = u.take_fragment()
+    if u.query_start is .Some(qs) {
+        u.serialization = u.serialization[0u64..qs.to_u64()].clone()
+        u.query_start = .None
+    }
+    if query is .Some(input) {
+        let qs: u32 = u.serialization.len().to_u32()
+        let st: SchemeType = SchemeType.from_scheme(u.scheme())
+        let se: u32 = u.scheme_end
+        let p: Parser = parser_from_str(u.serialization, .Setter)
+        p.serialization.push_byte('?')
+        let _ = parser_parse_query(mut p, st, se, input, cursor_new_trim_tab_and_newlines(input))
+        u.serialization = p.serialization.finish()
+        u.query_start = .Some(qs)
+    }
+    u.restore_fragment(frag)
+}
+
+/// Replaces this URL's query string with the `application/x-www-form-urlencoded` serialization of `pairs`.
+/// If `pairs` is empty, removes the query string (`set_query(.None)`).
+pub fn Url.set_query_pairs(mut u: Url, pairs: QueryPairs) {
+    if pairs.is_empty() {
+        u.set_query(.None)
+    } else {
+        u.set_query(.Some(pairs.to_string()))
+    }
+}
+
+/// Changes this URL's path.
+pub fn Url.set_path(mut u: Url, path: str) {
+    let after_path: str = u.take_after_path()
+    let old_after_pos: u32 = u.serialization.len().to_u32()
+    let is_opaque: bool = u.cannot_be_a_base()
+    let st: SchemeType = SchemeType.from_scheme(u.scheme())
+    let has_host: bool = u.has_host()
+    let prefix: str = u.serialization[0u64..u.path_start.to_u64()].clone()
+    let p: Parser = parser_from_str(prefix, .Setter)
+    if is_opaque {
+        if path.starts_with("/") {
+            p.serialization.push_str("%2F")
+            let rest: view str = path[1u64..path.len()]
+            let _ = parser_parse_cannot_be_a_base_path(mut p, rest, cursor_new_no_trim(rest))
+        } else {
+            let _ = parser_parse_cannot_be_a_base_path(mut p, path, cursor_new_no_trim(path))
+        }
+    } else {
+        let _ = parser_parse_path_start(mut p, st, mut has_host, path, cursor_new_no_trim(path))
+        let se: u64 = u.scheme_end.to_u64()
+        let ps: u64 = u.path_start.to_u64()
+        let need_insert_dot: bool = false
+        let need_remove_dot: bool = false
+        {
+            let sbytes: [u8] = p.serialization.view_of()
+            let slen: u64 = sbytes.len()
+            if ps == se + 1u64 {
+                if slen >= ps + 2u64 && sbytes[ps] == '/' && sbytes[ps + 1u64] == '/' {
+                    need_insert_dot = true
+                }
+            } else if ps == se + 3u64
+                && slen >= ps
+                && sbytes[se] == ':'
+                && sbytes[se + 1u64] == '/'
+                && sbytes[se + 2u64] == '.'
+            {
+                let has_ds: bool = slen >= ps + 2u64 && sbytes[ps] == '/' && sbytes[ps + 1u64] == '/'
+                if !has_ds {
+                    need_remove_dot = true
+                }
+            }
+        }
+        if need_insert_dot {
+            let full: str = p.serialization.finish()
+            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len() + 2u64)
+            rebuilt.push_str_range(full, 0u64, ps)
+            rebuilt.push_str("/.")
+            rebuilt.push_str_range(full, ps, full.len() - ps)
+            p.serialization = move rebuilt
+            u.path_start += 2u32
+        } else if need_remove_dot {
+            let full: str = p.serialization.finish()
+            let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len())
+            rebuilt.push_str_range(full, 0u64, se + 1u64)
+            rebuilt.push_str_range(full, ps, full.len() - ps)
+            p.serialization = move rebuilt
+            u.path_start -= 2u32
+        }
+    }
+    u.serialization = p.serialization.finish()
+    u.restore_after_path(old_after_pos, after_path)
+}
+
+priv fn Url.set_port_internal(mut u: Url, new_port: Option<u16>) {
+    match (u.port, new_port) {
+        (.None, .None) => {}
+        (.Some(_), .None) => {
+            let before: view str = u.serialization[0u64..u.host_end.to_u64()]
+            let after: view str = u.serialization[u.path_start.to_u64()..u.serialization.len()]
+            let out: std.text.Builder = std.text.Builder.with_capacity(before.len() + after.len())
+            out.push_str(before)
+            out.push_str(after)
+            let diff: u32 = u.path_start - u.host_end
+            u.serialization = out.finish()
+            u.path_start = u.host_end
+            if u.query_start is .Some(qs) {
+                u.query_start = .Some(qs - diff)
+            }
+            if u.fragment_start is .Some(fs) {
+                u.fragment_start = .Some(fs - diff)
+            }
+        }
+        (.Some(old), .Some(np)) if old == np => {}
+        (_, .Some(np)) => {
+            let before: view str = u.serialization[0u64..u.host_end.to_u64()]
+            let after: view str = u.serialization[u.path_start.to_u64()..u.serialization.len()]
+            let out: std.text.Builder = std.text.Builder.with_capacity(before.len() + after.len() + 6u64)
+            out.push_str(before)
+            out.push_byte(':')
+            out.push_u64(np.to_u64())
+            let old_ps: u32 = u.path_start
+            let new_ps: u32 = out.len().to_u32()
+            out.push_str(after)
+            u.serialization = out.finish()
+            u.path_start = new_ps
+            if u.query_start is .Some(qs) {
+                u.query_start = .Some(qs - old_ps + new_ps)
+            }
+            if u.fragment_start is .Some(fs) {
+                u.fragment_start = .Some(fs - old_ps + new_ps)
+            }
+        }
+    }
+    u.port = new_port
+}
+
+/// Changes this URL's port number (`None` removes the port; default ports are elided).
+/// Fails with `ParseError.CannotSetComponent` if the URL has no host, an empty host, or `file` scheme.
+pub fn Url.set_port(mut u: Url, port: Option<u16>) fails { ParseError } {
+    if !u.has_host() || u.scheme() == "file" {
+        fail ParseError.CannotSetComponent
+    }
+    let effective: Option<u16> = match port {
+        .Some(p) if default_port(u.scheme()) == .Some(p) => .None
+        _ => port
+    }
+    u.set_port_internal(effective)
+}
+
+priv fn Url.set_host_internal(mut u: Url, host: Host, opt_new_port: Option<Option<u16>>) {
+    let has_auth: bool = u.has_authority()
+    // If transitioning from an anarchist URL with a `/.` prefix (e.g. `non-spec:/.//p`)
+    // to a URL with authority, drop the `/.` prefix so it becomes `non-spec://h//p`.
+    let has_anarchist_dot: bool = !has_auth
+        && u.path_start == u.scheme_end + 3u32
+        && u.serialization.len() >= u.path_start.to_u64()
+        && u.serialization.byte(u.scheme_end.to_u64()) == ':'
+        && u.serialization.byte(u.scheme_end.to_u64() + 1u64) == '/'
+        && u.serialization.byte(u.scheme_end.to_u64() + 2u64) == '.'
+    let old_suffix_pos: u32 = if opt_new_port.is_some() || has_anarchist_dot { u.path_start } else { u.host_end }
+    let suffix: str = u.serialization[old_suffix_pos.to_u64()..u.serialization.len()].clone()
+    let out: std.text.Builder = std.text.Builder.with_capacity(u.serialization.len() + 32u64)
+    out.push_str_range(u.serialization, 0u64, u.host_start.to_u64())
+    if !has_auth {
+        out.push_str("//")
+        u.username_end += 2u32
+        u.host_start += 2u32
+    }
+    host.write_into(mut out)
+    u.host_end = out.len().to_u32()
+    u.host = host_to_internal(host)
+    if opt_new_port is .Some(new_port) {
+        u.port = new_port
+        if new_port is .Some(p) {
+            out.push_byte(':')
+            out.push_u64(p.to_u64())
+        }
+    }
+    let new_suffix_pos: u32 = out.len().to_u32()
+    out.push_str(suffix)
+    u.serialization = out.finish()
+    u.path_start = u.path_start - old_suffix_pos + new_suffix_pos
+    if u.query_start is .Some(qs) {
+        u.query_start = .Some(qs - old_suffix_pos + new_suffix_pos)
+    }
+    if u.fragment_start is .Some(fs) {
+        u.fragment_start = .Some(fs - old_suffix_pos + new_suffix_pos)
+    }
+}
+
+/// Changes or removes this URL's host (`None` removes authority on `file:` and non-special URLs).
+pub fn Url.set_host(mut u: Url, host: Option<str>) fails { ParseError } {
+    if u.cannot_be_a_base() {
+        fail ParseError.SetHostOnCannotBeABaseUrl
+    }
+    let st: SchemeType = SchemeType.from_scheme(u.scheme())
+    match host {
+        .Some(h) => {
+            if h.is_empty() && st == .SpecialNotFile {
+                fail ParseError.EmptyHost
+            }
+            let host_sub: view str = h
+            if !(h.starts_with("[") && h.ends_with("]")) {
+                let colon_pos: Option<u64> = .None
+                for i in 0u64..h.len() {
+                    if h.byte(i) == ':' {
+                        colon_pos = .Some(i)
+                        break
+                    }
+                }
+                match colon_pos {
+                    .Some(0u64) => fail ParseError.InvalidDomainCharacter
+                    .Some(idx) => host_sub = h[0u64..idx]
+                    .None => {}
+                }
+            }
+            if st.is_file() && host_sub.is_empty() {
+                u.set_host_internal(Host.Domain(""), .None)
+                return
+            }
+            if st.is_special() {
+                let parsed: Host = Host.parse(host_sub)?
+                match parsed {
+                    .Domain(d) if st.is_file() && d == "localhost" => {
+                        u.set_host_internal(Host.Domain(""), .None)
+                    }
+                    _ => u.set_host_internal(parsed, .None)
+                }
+            } else {
+                let parsed: Host = parse_opaque_host_internal(host_sub)?
+                u.set_host_internal(parsed, .None)
+            }
+        }
+        .None => {
+            if !u.has_host() {
+                return
+            }
+            if st == .SpecialNotFile {
+                fail ParseError.EmptyHost
+            }
+            let add_slash: bool = u.serialization.len() == u.path_start.to_u64()
+            let new_ps: u32 = if st.is_file() { u.scheme_end + 3u32 } else { u.scheme_end + 1u32 }
+            let out: std.text.Builder = std.text.Builder.with_capacity(u.serialization.len())
+            out.push_str_range(u.serialization, 0u64, new_ps.to_u64())
+            out.push_str_range(u.serialization, u.path_start.to_u64(), u.serialization.len() - u.path_start.to_u64())
+            if add_slash {
+                out.push_byte('/')
+            }
+            let diff: u32 = u.path_start - new_ps
+            u.serialization = out.finish()
+            u.path_start = new_ps
+            u.username_end = new_ps
+            u.host_start = new_ps
+            u.host_end = new_ps
+            u.host = .None
+            u.port = .None
+            if u.query_start is .Some(qs) {
+                u.query_start = .Some(qs - diff)
+            }
+            if u.fragment_start is .Some(fs) {
+                u.fragment_start = .Some(fs - diff)
+            }
+        }
+    }
+}
+
+/// Sets this URL's host directly to an `Ipv4Addr` (skips the host parser).
+pub fn Url.set_ip_host_v4(mut u: Url, addr: Ipv4Addr) fails { ParseError } {
+    if u.cannot_be_a_base() {
+        fail ParseError.SetHostOnCannotBeABaseUrl
+    }
+    u.set_host_internal(Host.Ipv4(addr), .None)
+}
+
+/// Sets this URL's host directly to an `Ipv6Addr` (skips the host parser).
+pub fn Url.set_ip_host_v6(mut u: Url, addr: Ipv6Addr) fails { ParseError } {
+    if u.cannot_be_a_base() {
+        fail ParseError.SetHostOnCannotBeABaseUrl
+    }
+    u.set_host_internal(Host.Ipv6(addr), .None)
+}
+
+/// Changes this URL's username (percent-encoded with `USERINFO`).
+pub fn Url.set_username(mut u: Url, username: str) fails { ParseError } {
+    if !u.has_host() || u.scheme() == "file" {
+        fail ParseError.CannotSetComponent
+    }
+    let username_start: u32 = u.scheme_end + 3u32
+    let existing: view str = u.serialization[username_start.to_u64()..u.username_end.to_u64()]
+    if existing == username {
+        return
+    }
+    let after_username: str = u.serialization[u.username_end.to_u64()..u.serialization.len()].clone()
+    let out: std.text.Builder = std.text.Builder.with_capacity(u.serialization.len() + username.len() + 4u64)
+    out.push_str_range(u.serialization, 0u64, username_start.to_u64())
+    utf8_percent_encode_into(username, USERINFO, mut out)
+
+    let removed_bytes: u32 = u.username_end
+    let new_ue: u32 = out.len().to_u32()
+    u.username_end = new_ue
+    let added_bytes: u32 = new_ue
+
+    let new_empty: bool = new_ue == username_start
+    let first_after: Option<u8> = if after_username.is_empty() { .None } else { .Some(after_username.byte(0u64)) }
+    if new_empty && first_after == .Some('@') {
+        removed_bytes += 1u32
+        out.push_str_range(after_username, 1u64, after_username.len() - 1u64)
+    } else if (!new_empty && first_after == .Some('@')) || first_after == .Some(':') || new_empty {
+        out.push_str(after_username)
+    } else {
+        added_bytes += 1u32
+        out.push_byte('@')
+        out.push_str(after_username)
+    }
+
+    u.serialization = out.finish()
+    u.host_start = u.host_start - removed_bytes + added_bytes
+    u.host_end = u.host_end - removed_bytes + added_bytes
+    u.path_start = u.path_start - removed_bytes + added_bytes
+    if u.query_start is .Some(qs) {
+        u.query_start = .Some(qs - removed_bytes + added_bytes)
+    }
+    if u.fragment_start is .Some(fs) {
+        u.fragment_start = .Some(fs - removed_bytes + added_bytes)
+    }
+}
+
+/// Changes this URL's password (`None` or `Some("")` removes the password).
+pub fn Url.set_password(mut u: Url, password: Option<str>) fails { ParseError } {
+    if !u.has_host() || u.scheme() == "file" {
+        fail ParseError.CannotSetComponent
+    }
+    let pw: view str = match password {
+        .Some(s) => s
+        .None => ""
+    }
+    if !pw.is_empty() {
+        let host_and_after: str = u.serialization[u.host_start.to_u64()..u.serialization.len()].clone()
+        let out: std.text.Builder = std.text.Builder.with_capacity(u.serialization.len() + pw.len() + 4u64)
+        out.push_str_range(u.serialization, 0u64, u.username_end.to_u64())
+        out.push_byte(':')
+        utf8_percent_encode_into(pw, USERINFO, mut out)
+        out.push_byte('@')
+        let old_hs: u32 = u.host_start
+        let new_hs: u32 = out.len().to_u32()
+        out.push_str(host_and_after)
+        u.serialization = out.finish()
+        u.host_start = new_hs
+        u.host_end = u.host_end - old_hs + new_hs
+        u.path_start = u.path_start - old_hs + new_hs
+        if u.query_start is .Some(qs) {
+            u.query_start = .Some(qs - old_hs + new_hs)
+        }
+        if u.fragment_start is .Some(fs) {
+            u.fragment_start = .Some(fs - old_hs + new_hs)
+        }
+    } else if u.username_end.to_u64() < u.serialization.len()
+        && u.serialization.byte(u.username_end.to_u64()) == ':'
+        && u.username_end + 1u32 < u.host_start
+    {
+        let username_start: u32 = u.scheme_end + 3u32
+        let empty_username: bool = username_start == u.username_end
+        let del_start: u32 = u.username_end
+        let del_end: u32 = if empty_username { u.host_start } else { u.host_start - 1u32 }
+        let out: std.text.Builder = std.text.Builder.with_capacity(u.serialization.len())
+        out.push_str_range(u.serialization, 0u64, del_start.to_u64())
+        out.push_str_range(u.serialization, del_end.to_u64(), u.serialization.len() - del_end.to_u64())
+        let diff: u32 = del_end - del_start
+        u.serialization = out.finish()
+        u.host_start -= diff
+        u.host_end -= diff
+        u.path_start -= diff
+        if u.query_start is .Some(qs) {
+            u.query_start = .Some(qs - diff)
+        }
+        if u.fragment_start is .Some(fs) {
+            u.fragment_start = .Some(fs - diff)
+        }
+    }
+}
+
+/// Changes this URL's scheme per WHATWG scheme state override rules.
+pub fn Url.set_scheme(mut u: Url, scheme: str) fails { ParseError } {
+    let p: Parser = parser_new(scheme.len() + u.serialization.len(), .Setter)
+    let .Some(remaining) = parser_parse_scheme(mut p, scheme, cursor_new_no_trim(scheme)) else {
+        fail ParseError.InvalidScheme
+    }
+    if !cursor_is_empty(scheme, remaining) {
+        fail ParseError.InvalidScheme
+    }
+    let new_st: SchemeType = classify_scheme_bytes(p.serialization.view_of())
+    let old_st: SchemeType = SchemeType.from_scheme(u.scheme())
+    if new_st.is_special() != old_st.is_special() {
+        fail ParseError.InvalidScheme
+    }
+    let has_creds_or_port: bool = !u.username().is_empty() || u.password().is_some() || u.port.is_some()
+    if new_st.is_file() && has_creds_or_port {
+        fail ParseError.InvalidScheme
+    }
+    if old_st.is_file() && !new_st.is_file() && !u.has_host() {
+        fail ParseError.InvalidScheme
+    }
+    if !u.has_host() && new_st == .SpecialNotFile {
+        fail ParseError.InvalidScheme
+    }
+
+    let old_se: u32 = u.scheme_end
+    let new_se: u32 = to_u32_offset(p.serialization.len())?
+    p.serialization.push_str_range(u.serialization, old_se.to_u64(), u.serialization.len() - old_se.to_u64())
+    u.serialization = p.serialization.finish()
+    u.scheme_end = new_se
+    u.username_end = u.username_end - old_se + new_se
+    u.host_start = u.host_start - old_se + new_se
+    u.host_end = u.host_end - old_se + new_se
+    u.path_start = u.path_start - old_se + new_se
+    if u.query_start is .Some(qs) {
+        u.query_start = .Some(qs - old_se + new_se)
+    }
+    if u.fragment_start is .Some(fs) {
+        u.fragment_start = .Some(fs - old_se + new_se)
+    }
+    if u.port is .Some(cur_port) {
+        if default_port(u.scheme()) == .Some(cur_port) {
+            u.set_port_internal(.None)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// WHATWG DOM-compatible getters & setters (matching `url::quirks` and WPT)
+// -----------------------------------------------------------------------------
+
+/// DOM `url.protocol` getter (scheme including trailing `:`, e.g. `"https:"`).
+@inline
+pub fn Url.protocol(u: Url) -> view str {
+    u.serialization[0u64..(u.scheme_end.to_u64() + 1u64)]
+}
+
+/// DOM `url.protocol = value` setter (ignores everything after the first `:`).
+pub fn Url.set_protocol(mut u: Url, new_protocol: str) fails { ParseError } {
+    let end: u64 = new_protocol.len()
+    for i in 0u64..end {
+        if new_protocol.byte(i) == ':' {
+            end = i
+            break
+        }
+    }
+    u.set_scheme(new_protocol[0u64..end])?
+}
+
+/// DOM `url.host` getter (`host` or `host:port`, or `""` when absent).
+pub fn Url.host_and_port(u: Url) -> view str {
+    if u.has_authority() {
+        u.serialization[u.host_start.to_u64()..u.path_start.to_u64()]
+    } else {
+        ""
+    }
+}
+
+/// DOM `url.hostname` getter (`host` without port, or `""` when absent).
+@inline
+pub fn Url.hostname(u: Url) -> view str {
+    match u.host_str() {
+        .Some(h) => h
+        .None => ""
+    }
+}
+
+/// DOM `url.port` getter (decimal port string, or `""` when absent/default).
+pub fn Url.port_str(u: Url) -> view str {
+    if u.port.is_some() {
+        u.serialization[(u.host_end.to_u64() + 1u64)..u.path_start.to_u64()]
+    } else {
+        ""
+    }
+}
+
+/// DOM `url.search` getter (`"?query"`, or `""` when query is absent or empty).
+pub fn Url.search(u: Url) -> view str {
+    match u.query_start {
+        .None => ""
+        .Some(qs) => {
+            let end: u64 = match u.fragment_start {
+                .Some(fs) => fs.to_u64()
+                .None => u.serialization.len()
+            }
+            if end - qs.to_u64() <= 1u64 { "" } else { u.serialization[qs.to_u64()..end] }
+        }
+    }
+}
+
+/// DOM `url.hash` getter (`"#fragment"`, or `""` when fragment is absent or empty).
+pub fn Url.hash(u: Url) -> view str {
+    match u.fragment_start {
+        .None => ""
+        .Some(fs) => {
+            let end: u64 = u.serialization.len()
+            if end - fs.to_u64() <= 1u64 { "" } else { u.serialization[fs.to_u64()..end] }
+        }
+    }
+}
+
+/// DOM `url.host = value` setter (parses host and optional `:port`).
+pub fn Url.set_host_and_port(mut u: Url, new_host: str) fails { ParseError } {
+    if u.cannot_be_a_base() {
+        fail ParseError.SetHostOnCannotBeABaseUrl
+    }
+    let cur: Cursor = cursor_new_no_trim(new_host)
+    let st: SchemeType = SchemeType.from_scheme(u.scheme())
+    if st.is_file() && cursor_is_empty(new_host, cur) {
+        u.set_host_internal(Host.Domain(""), .None)
+        return
+    }
+    let (host, rem): (Host, Cursor) = parse_host_cursor(new_host, cur, st)?
+    let host_is_empty: bool = match host {
+        .Domain(d) => d.is_empty()
+        _ => false
+    }
+    let opt_port: Option<Option<u16>> = if cursor_split_prefix_byte(new_host, rem, ':') is .Some(after_colon) {
+        if host_is_empty {
+            fail ParseError.EmptyHost
+        }
+        if cursor_is_empty(new_host, after_colon) {
+            .None
+        } else {
+            let def_p: Option<u16> = default_port(u.scheme())
+            let parsed_res: Result<(Option<u16>, Cursor), ParseError> =
+                try parse_port_cursor(new_host, after_colon, def_p, .Setter)
+            match parsed_res {
+                .Ok((p, _)) => .Some(p)
+                .Err(_) => .None
+            }
+        }
+    } else {
+        .None
+    }
+    let setting_some_port: bool = match opt_port {
+        .Some(.Some(_)) => true
+        _ => false
+    }
+    if host_is_empty && (!u.username().is_empty() || u.password().is_some() || setting_some_port || u.port.is_some()) {
+        fail ParseError.EmptyHost
+    }
+    u.set_host_internal(host, opt_port)
+}
+
+/// DOM `url.hostname = value` setter (parses host only; rejects `:port`).
+pub fn Url.set_hostname(mut u: Url, new_hostname: str) fails { ParseError } {
+    if u.cannot_be_a_base() {
+        fail ParseError.SetHostOnCannotBeABaseUrl
+    }
+    let cur: Cursor = cursor_new_no_trim(new_hostname)
+    let st: SchemeType = SchemeType.from_scheme(u.scheme())
+    if st.is_file() && new_hostname.is_empty() {
+        u.set_host_internal(Host.Domain(""), .None)
+        return
+    }
+    let (host, rem): (Host, Cursor) = parse_host_cursor(new_hostname, cur, st)?
+    if cursor_starts_with_byte(new_hostname, rem, ':') {
+        fail ParseError.InvalidDomainCharacter
+    }
+    let host_is_empty: bool = match host {
+        .Domain(d) => d.is_empty()
+        _ => false
+    }
+    if host_is_empty {
+        if st == .SpecialNotFile || u.port.is_some() || !u.username().is_empty() || u.password().is_some() {
+            fail ParseError.EmptyHost
+        }
+    }
+    u.set_host_internal(host, .None)
+}
+
+/// DOM `url.port = value` setter (parses decimal port string; `""` clears port).
+pub fn Url.set_port_str(mut u: Url, new_port: str) fails { ParseError } {
+    if !u.has_host() || u.scheme() == "file" {
+        fail ParseError.CannotSetComponent
+    }
+    let cur: Cursor = cursor_new_no_trim(new_port)
+    if !new_port.is_empty() && cursor_is_empty(new_port, cur) {
+        fail ParseError.InvalidPort
+    }
+    let def_p: Option<u16> = default_port(u.scheme())
+    let (parsed, _): (Option<u16>, Cursor) = parse_port_cursor(new_port, cur, def_p, .Setter)?
+    u.set_port_internal(parsed)
+}
+
+/// DOM `url.pathname = value` setter (no-op on cannot-be-a-base URLs).
+pub fn Url.set_pathname(mut u: Url, new_pathname: str) {
+    if u.cannot_be_a_base() {
+        return
+    }
+    let st: SchemeType = SchemeType.from_scheme(u.scheme())
+    if new_pathname.starts_with("/") || (st.is_special() && new_pathname.starts_with("\\")) {
+        u.set_path(new_pathname)
+    } else if st.is_special() || !new_pathname.is_empty() || !u.has_authority() {
+        let out: std.text.Builder = std.text.Builder.with_capacity(new_pathname.len() + 1u64)
+        out.push_byte('/')
+        out.push_str(new_pathname)
+        u.set_path(out.finish())
+    } else {
+        u.set_path(new_pathname)
+    }
+}
+
+/// DOM `url.search = value` setter (strips a single leading `?`, `""` clears query).
+pub fn Url.set_search(mut u: Url, new_search: str) {
+    if new_search.is_empty() {
+        u.set_query(.None)
+    } else if new_search.starts_with("?") {
+        u.set_query(.Some(new_search[1u64..new_search.len()].clone()))
+    } else {
+        u.set_query(.Some(new_search.clone()))
+    }
+}
+
+/// DOM `url.hash = value` setter (strips a single leading `#`, `""` clears fragment).
+pub fn Url.set_hash(mut u: Url, new_hash: str) {
+    if new_hash.is_empty() {
+        u.set_fragment(.None)
+    } else if new_hash.starts_with("#") {
+        u.set_fragment(.Some(new_hash[1u64..new_hash.len()].clone()))
+    } else {
+        u.set_fragment(.Some(new_hash.clone()))
+    }
+}
+
+/// Verifies all internal offset invariants of `Url` and checks round-trip re-parsing.
+pub fn Url.check_invariants(u: Url) -> bool {
+    let n: u64 = u.serialization.len()
+    let se: u64 = u.scheme_end.to_u64()
+    let ue: u64 = u.username_end.to_u64()
+    let hs: u64 = u.host_start.to_u64()
+    let he: u64 = u.host_end.to_u64()
+    let ps: u64 = u.path_start.to_u64()
+    if se < 1u64 || se >= n || u.serialization.byte(se) != ':' {
+        return false
+    }
+    if !(se <= ue && ue <= hs && hs <= he && he <= ps && ps <= n) {
+        return false
+    }
+    if u.query_start is .Some(qs) {
+        if qs.to_u64() < ps || qs.to_u64() >= n || u.serialization.byte(qs.to_u64()) != '?' {
+            return false
+        }
+    }
+    if u.fragment_start is .Some(fs) {
+        if fs.to_u64() < ps || fs.to_u64() >= n || u.serialization.byte(fs.to_u64()) != '#' {
+            return false
+        }
+        if u.query_start is .Some(qs) {
+            if fs <= qs {
+                return false
+            }
+        }
+    }
+    let reparsed_res: Result<Url, ParseError> = try Url.parse(u.serialization)
+    let .Ok(other) = move reparsed_res else { return false }
+    u.serialization == other.serialization
+        && u.scheme_end == other.scheme_end
+        && u.username_end == other.username_end
+        && u.host_start == other.host_start
+        && u.host_end == other.host_end
+        && u.port == other.port
+        && u.path_start == other.path_start
+        && u.query_start == other.query_start
+        && u.fragment_start == other.fragment_start
+}

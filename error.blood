@@ -1,0 +1,93 @@
+/// Error and non-fatal syntax-violation types for the WHATWG URL parser and setters.
+namespace whatwg_url
+
+/// Errors that can occur during WHATWG URL parsing, IDNA/Punycode processing, or mutation.
+@derive(Copy, Eq, Hash, Show)
+pub enum ParseError {
+    /// A host was required (for example in a special URL or with credentials/port) but empty.
+    EmptyHost
+    /// Internationalized domain name (IDNA / UTS #46 / RFC 3492 Punycode) processing failed.
+    IdnaError
+    /// A port number was out of range (`> 65535`) or contained invalid characters.
+    InvalidPort
+    /// An IPv4 address could not be parsed per WHATWG IPv4 rules.
+    InvalidIpv4Address
+    /// An IPv6 address could not be parsed per WHATWG IPv6 rules.
+    InvalidIpv6Address
+    /// A host contained a forbidden host or domain code point.
+    InvalidDomainCharacter
+    /// A relative URL was parsed without a base URL.
+    RelativeUrlWithoutBase
+    /// A relative URL was parsed against a cannot-be-a-base (opaque-path) base URL.
+    RelativeUrlWithCannotBeABaseBase
+    /// Attempted to set a host on a cannot-be-a-base URL.
+    SetHostOnCannotBeABaseUrl
+    /// Attempted to set an invalid or incompatible scheme, or mutate an unsupported component.
+    InvalidScheme
+    /// Attempted to set credentials or port on a URL without a host, with an empty host, or with `file` scheme.
+    CannotSetComponent
+    /// URL serialization exceeded the 32-bit offset limit (`4 GiB`).
+    Overflow
+}
+
+/// Human-readable description of a `ParseError`.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .EmptyHost => "empty host"
+        .IdnaError => "invalid international domain name"
+        .InvalidPort => "invalid port number"
+        .InvalidIpv4Address => "invalid IPv4 address"
+        .InvalidIpv6Address => "invalid IPv6 address"
+        .InvalidDomainCharacter => "invalid domain character"
+        .RelativeUrlWithoutBase => "relative URL without a base"
+        .RelativeUrlWithCannotBeABaseBase => "relative URL with a cannot-be-a-base base"
+        .SetHostOnCannotBeABaseUrl => "a cannot-be-a-base URL does not have a host to set"
+        .InvalidScheme => "invalid or incompatible scheme"
+        .CannotSetComponent => "cannot set component on this URL"
+        .Overflow => "URLs larger than 4 GiB are not supported"
+    }
+}
+
+/// Non-fatal WHATWG URL syntax violations that may be recorded while parsing.
+@derive(Copy, Eq, Hash, Show)
+pub enum SyntaxViolation {
+    /// Backslash (`\`) used as a separator in a special URL.
+    Backslash
+    /// Leading or trailing C0 control or space characters were stripped.
+    C0SpaceIgnored
+    /// Credentials (username or password) were embedded in the URL.
+    EmbeddedCredentials
+    /// Expected `//` after a special scheme.
+    ExpectedDoubleSlash
+    /// Expected `//` after `file:`.
+    ExpectedFileDoubleSlash
+    /// A `file:` URL had both a host and a Windows drive letter.
+    FileWithHostAndWindowsDrive
+    /// A code point outside the WHATWG URL code point set was encountered.
+    NonUrlCodePoint
+    /// A NUL byte was encountered in a fragment identifier.
+    NullInFragment
+    /// Expected two ASCII hex digits after `%`.
+    PercentDecode
+    /// ASCII tab or newline characters were removed from the input.
+    TabOrNewlineIgnored
+    /// Unencoded `@` sign appeared inside username or password.
+    UnencodedAtSign
+}
+
+/// Human-readable description of a `SyntaxViolation`.
+pub fn SyntaxViolation.description(v: SyntaxViolation) -> str {
+    match v {
+        .Backslash => "backslash"
+        .C0SpaceIgnored => "leading or trailing control or space characters are ignored in URLs"
+        .EmbeddedCredentials => "embedding authentication information in a URL is not recommended"
+        .ExpectedDoubleSlash => "expected //"
+        .ExpectedFileDoubleSlash => "expected // after file:"
+        .FileWithHostAndWindowsDrive => "file: with host and Windows drive letter"
+        .NonUrlCodePoint => "non-URL code point"
+        .NullInFragment => "NULL characters are ignored in URL fragment identifiers"
+        .PercentDecode => "expected 2 hex digits after %"
+        .TabOrNewlineIgnored => "tabs or newlines are ignored in URLs"
+        .UnencodedAtSign => "unencoded @ sign in username or password"
+    }
+}

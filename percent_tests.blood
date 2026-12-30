@@ -1,0 +1,114 @@
+/// Unit tests for WHATWG percent-encoding sets and percent-encoding / decoding.
+namespace whatwg_url
+
+test "ascii_set_operations" {
+    let empty: AsciiSet = AsciiSet.empty()
+    assert !empty.contains('A')
+    assert !empty.should_percent_encode('A')
+    assert empty.should_percent_encode(0x80u8)
+    assert empty.should_percent_encode(0xFFu8)
+
+    let ab: AsciiSet = empty.add('A').add('B')
+    assert ab.contains('A')
+    assert ab.contains('B')
+    assert !ab.contains('C')
+    assert ab.remove('A').contains('B')
+    assert !ab.remove('A').contains('A')
+
+    let u: AsciiSet = empty.add('A').union(empty.add('B'))
+    assert u == ab
+
+    let comp: AsciiSet = ab.complement()
+    assert !comp.contains('A')
+    assert !comp.contains('B')
+    assert comp.contains('C')
+
+    // Adding or removing non-ASCII bytes is a no-op
+    assert empty.add(0x80u8) == empty
+    assert CONTROLS.remove(0xFFu8) == CONTROLS
+}
+
+test "whatwg_encode_sets_membership" {
+    // CONTROLS: 0x00..=0x1F and 0x7F
+    assert CONTROLS.contains(0x00u8)
+    assert CONTROLS.contains(0x1Fu8)
+    assert !CONTROLS.contains(' ')
+    assert !CONTROLS.contains(0x7Eu8)
+    assert CONTROLS.contains(0x7Fu8)
+
+    // FRAGMENT adds space, ", <, >, `
+    assert FRAGMENT.contains(' ')
+    assert FRAGMENT.contains('"')
+    assert FRAGMENT.contains('<')
+    assert FRAGMENT.contains('>')
+    assert FRAGMENT.contains('`')
+    assert !FRAGMENT.contains('#')
+    assert !FRAGMENT.contains('?')
+
+    // QUERY adds space, ", #, <, >
+    assert QUERY.contains('#')
+    assert !QUERY.contains('\'')
+    assert !QUERY.contains('`')
+
+    // SPECIAL_QUERY adds '
+    assert SPECIAL_QUERY.contains('\'')
+
+    // PATH adds ?, ^, `, {, }
+    assert PATH.contains('?')
+    assert PATH.contains('^')
+    assert PATH.contains('`')
+    assert PATH.contains('{')
+    assert PATH.contains('}')
+    assert !PATH.contains('/')
+
+    // USERINFO adds /, :, ;, =, @, [, \, ], |
+    assert USERINFO.contains('/')
+    assert USERINFO.contains(':')
+    assert USERINFO.contains('@')
+    assert USERINFO.contains('\\')
+    assert USERINFO.contains('|')
+    assert !USERINFO.contains('$')
+
+    // COMPONENT adds $, %, &, +, ,
+    assert COMPONENT.contains('$')
+    assert COMPONENT.contains('%')
+    assert COMPONENT.contains('&')
+    assert COMPONENT.contains('+')
+    assert COMPONENT.contains(',')
+}
+
+test "percent_encode_and_decode_roundtrip" {
+    assert percent_encode_byte(0x00u8) == "%00"
+    assert percent_encode_byte(0x20u8) == "%20"
+    assert percent_encode_byte(0xFFu8) == "%FF"
+
+    assert utf8_percent_encode("foo bar?", FRAGMENT) == "foo%20bar?"
+    assert utf8_percent_encode("foo bar?", PATH) == "foo%20bar%3F"
+    assert utf8_percent_encode("a/b:c@d", USERINFO) == "a%2Fb%3Ac%40d"
+    assert utf8_percent_encode("a+b&c=d", COMPONENT) == "a%2Bb%26c%3Dd"
+    assert utf8_percent_encode("café", PATH) == "caf%C3%A9"
+    assert utf8_percent_encode("你好", QUERY) == "%E4%BD%A0%E5%A5%BD"
+
+    let raw: Vec<u8> = [0x61u8, 0x20u8, 0xFFu8]
+    assert percent_encode(raw.view_of(), FRAGMENT) == "a%20%FF"
+
+    let dec_ok: str = percent_decode_utf8("caf%C3%A9%20100%25")?
+    assert dec_ok == "café 100%"
+
+    // Malformed % sequences stay literal
+    let dec_lit: str = percent_decode_utf8("100%ZZ%2")?
+    assert dec_lit == "100%ZZ%2"
+
+    // Invalid UTF-8 fails strict decode and produces U+FFFD in lossy decode
+    let bad_utf8: Result<str, std.Malformed> = try percent_decode_utf8("%FF%FE")
+    assert bad_utf8.is_err()
+    assert percent_decode_utf8_lossy("%FF") == "\u{fffd}"
+}
+
+test "form_urlencoded_primitives" {
+    assert form_urlencode("hello world!") == "hello+world%21"
+    assert form_urlencode("a*b-c.d_e") == "a*b-c.d_e"
+    assert form_urlencode("Été+hiver") == "%C3%89t%C3%A9%2Bhiver"
+    assert form_urldecode("hello+world%21") == "hello world!"
+    assert form_urldecode("%C3%89t%C3%A9%2Bhiver") == "Été+hiver"
+}

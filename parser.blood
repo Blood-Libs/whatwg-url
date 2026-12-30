@@ -1,0 +1,1498 @@
+/// WHATWG URL Living Standard parser state machine.
+///
+/// Implements the basic URL parser (`https://url.spec.whatwg.org/#concept-basic-url-parser`)
+/// producing flat canonical serialization strings and compact `u32` component offsets,
+/// inspired by `servo/rust-url`.
+namespace whatwg_url
+
+/// Context controlling parser behavior (full URL parsing vs component setters).
+@derive(Copy, Eq, Show)
+priv enum ParseContext {
+    UrlParser
+    Setter
+    PathSegmentSetter
+}
+
+/// Pure `Copy` byte-range cursor over a UTF-8 input `str`.
+/// Helper functions skip ASCII `\t`, `\n`, `\r` transparently without allocating.
+@derive(Copy, Eq)
+priv struct Cursor {
+    priv pos: u64
+    priv end: u64
+}
+
+@inline
+priv fn is_tab_or_newline(b: u8) -> bool {
+    b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+@inline
+priv fn is_c0_or_space(b: u8) -> bool {
+    b <= 0x20u8
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cursor_new_no_trim(src: str) -> Cursor {
+    Cursor { pos: 0u64, end: src.len() }
+}
+
+priv fn cursor_new_trim_c0_and_space(src: str) -> Cursor {
+    let start: u64 = 0u64
+    let end: u64 = src.len()
+    while start < end && is_c0_or_space(src.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_c0_or_space(src.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    Cursor { pos: start, end }
+}
+
+priv fn cursor_new_trim_tab_and_newlines(src: str) -> Cursor {
+    let start: u64 = 0u64
+    let end: u64 = src.len()
+    while start < end && is_tab_or_newline(src.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_tab_or_newline(src.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    Cursor { pos: start, end }
+}
+
+@inline
+priv fn cursor_skip_ignored(src: str, cur: Cursor) -> Cursor {
+    let p: u64 = cur.pos
+    while p < cur.end && is_tab_or_newline(src.byte(p)) {
+        p += 1u64
+    }
+    Cursor { pos: p, end: cur.end }
+}
+
+priv fn cursor_is_empty(src: str, cur: Cursor) -> bool {
+    let c: Cursor = cursor_skip_ignored(src, cur)
+    c.pos >= c.end
+}
+
+priv fn cursor_peek_byte(src: str, cur: Cursor) -> Option<u8> {
+    let c: Cursor = cursor_skip_ignored(src, cur)
+    if c.pos < c.end {
+        .Some(src.byte(c.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn cursor_split_first_byte(src: str, cur: Cursor) -> (Option<u8>, Cursor) {
+    let c: Cursor = cursor_skip_ignored(src, cur)
+    if c.pos < c.end {
+        let b: u8 = src.byte(c.pos)
+        (.Some(b), Cursor { pos: c.pos + 1u64, end: c.end })
+    } else {
+        (.None, c)
+    }
+}
+
+/// Decodes the next non-ignored UTF-8 scalar, returning `Some((cp, byte_start, byte_end, next_cur))`.
+priv fn cursor_next_scalar(src: str, cur: Cursor) -> Option<(u32, u64, u64, Cursor)> {
+    let c: Cursor = cursor_skip_ignored(src, cur)
+    if c.pos >= c.end {
+        return .None
+    }
+    let start: u64 = c.pos
+    let dec: std.text.Decoded = std.text.decode_char(src, start)
+    let next_pos: u64 = start + dec.len
+    let cp: u32 = dec.c
+    .Some((cp, start, next_pos, Cursor { pos: next_pos, end: c.end }))
+}
+
+priv fn cursor_starts_with_byte(src: str, cur: Cursor, b: u8) -> bool {
+    cursor_peek_byte(src, cur) == .Some(b)
+}
+
+priv fn cursor_split_prefix_byte(src: str, cur: Cursor, b: u8) -> Option<Cursor> {
+    let (first, rem): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    if first == .Some(b) { .Some(rem) } else { .None }
+}
+
+priv fn cursor_split_prefix_two(src: str, cur: Cursor, a: u8, b: u8) -> Option<Cursor> {
+    let (f0, r0): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    if f0 != .Some(a) {
+        return .None
+    }
+    let (f1, r1): (Option<u8>, Cursor) = cursor_split_first_byte(src, r0)
+    if f1 == .Some(b) { .Some(r1) } else { .None }
+}
+
+/// Counts consecutive leading `/` or `\` (ignoring ASCII tabs/newlines).
+priv fn cursor_count_slashes(src: str, cur: Cursor) -> (u64, Cursor) {
+    let rem: Cursor = cur
+    let count: u64 = 0u64
+    loop {
+        let (b_opt, next): (Option<u8>, Cursor) = cursor_split_first_byte(src, rem)
+        match b_opt {
+            .Some('/') | .Some('\\') => {
+                rem = next
+                count += 1u64
+            }
+            _ => break
+        }
+    }
+    (count, rem)
+}
+
+@inline
+priv fn is_windows_drive_letter_bytes(bytes: [u8]) -> bool {
+    bytes.len() == 2u64 && is_ascii_alpha(bytes[0u64]) && (bytes[1u64] == ':' || bytes[1u64] == '|')
+}
+
+@inline
+priv fn is_normalized_windows_drive_letter_bytes(bytes: [u8]) -> bool {
+    bytes.len() == 2u64 && is_ascii_alpha(bytes[0u64]) && bytes[1u64] == ':'
+}
+
+priv fn starts_with_windows_drive_letter_segment(src: str, cur: Cursor) -> bool {
+    let (b0_opt, r0): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    let .Some(b0) = b0_opt else { return false }
+    if !is_ascii_alpha(b0) {
+        return false
+    }
+    let (b1_opt, r1): (Option<u8>, Cursor) = cursor_split_first_byte(src, r0)
+    let .Some(b1) = b1_opt else { return false }
+    if b1 != ':' && b1 != '|' {
+        return false
+    }
+    match cursor_peek_byte(src, r1) {
+        .None => true
+        .Some('/') | .Some('\\') | .Some('?') | .Some('#') => true
+        _ => false
+    }
+}
+
+priv fn to_u32_offset(v: u64) -> u32 fails { ParseError } {
+    if v <= 0xffff_ffffu64 {
+        v.to_u32()
+    } else {
+        fail ParseError.Overflow
+    }
+}
+
+/// Internal mutable parser state accumulating the canonical URL serialization.
+priv struct Parser {
+    priv serialization: std.text.Builder
+    priv context: ParseContext
+}
+
+priv fn parser_new(capacity: u64, context: ParseContext) -> Parser {
+    Parser {
+        serialization: std.text.Builder.with_capacity(capacity)
+        context
+    }
+}
+
+priv fn parser_from_str(s: str, context: ParseContext) -> Parser {
+    Parser {
+        serialization: std.text.Builder.from_str(s)
+        context
+    }
+}
+
+priv fn parser_ends_with_byte(p: Parser, b: u8) -> bool {
+    let len: u64 = p.serialization.len()
+    len > 0u64 && p.serialization.byte(len - 1u64) == b
+}
+
+priv fn bytes_equal_str(bytes: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if bytes.len() != sb.len() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn classify_scheme_bytes(bytes: [u8]) -> SchemeType {
+    if bytes_equal_str(bytes, "http")
+        || bytes_equal_str(bytes, "https")
+        || bytes_equal_str(bytes, "ws")
+        || bytes_equal_str(bytes, "wss")
+        || bytes_equal_str(bytes, "ftp")
+    {
+        .SpecialNotFile
+    } else if bytes_equal_str(bytes, "file") {
+        .File
+    } else {
+        .NotSpecial
+    }
+}
+
+priv fn default_port_bytes(bytes: [u8]) -> Option<u16> {
+    if bytes_equal_str(bytes, "http") || bytes_equal_str(bytes, "ws") {
+        .Some(80u16)
+    } else if bytes_equal_str(bytes, "https") || bytes_equal_str(bytes, "wss") {
+        .Some(443u16)
+    } else if bytes_equal_str(bytes, "ftp") {
+        .Some(21u16)
+    } else {
+        .None
+    }
+}
+
+/// Entry point of the WHATWG basic URL parser.
+priv fn parse_url_with_optional_base(raw_input: str, base_opt: Option<Url>) -> Url fails { ParseError } {
+    let cur: Cursor = cursor_new_trim_c0_and_space(raw_input)
+    let p: Parser = parser_new(raw_input.len() + 16u64, .UrlParser)
+
+    if parser_parse_scheme(mut p, raw_input, cur) is .Some(remaining) {
+        return parser_parse_with_scheme(move p, raw_input, remaining, base_opt)?
+    }
+
+    // No-scheme state
+    let .Some(base_url) = base_opt else {
+        fail ParseError.RelativeUrlWithoutBase
+    }
+    if cursor_starts_with_byte(raw_input, cur, '#') {
+        return parser_fragment_only(move p, base_url, raw_input, cur)?
+    }
+    if base_url.cannot_be_a_base() {
+        fail ParseError.RelativeUrlWithCannotBeABaseBase
+    }
+    let st: SchemeType = SchemeType.from_scheme(base_url.scheme())
+    if st.is_file() {
+        parser_parse_file(move p, raw_input, cur, .Some(base_url.clone()))?
+    } else {
+        parser_parse_relative(move p, raw_input, cur, st, base_url)?
+    }
+}
+
+/// Parses a URL scheme into `p.serialization` (lowercased ASCII) up to `:` (or EOF in Setter context).
+priv fn parser_parse_scheme(mut p: Parser, src: str, cur: Cursor) -> Option<Cursor> {
+    match cursor_peek_byte(src, cur) {
+        .Some(first) if is_ascii_alpha(first) => {}
+        _ => return .None
+    }
+    let rem: Cursor = cur
+    loop {
+        let (b_opt, next): (Option<u8>, Cursor) = cursor_split_first_byte(src, rem)
+        rem = next
+        match b_opt {
+            .Some(b) => {
+                if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+                    p.serialization.push_byte(b)
+                } else if b >= 'A' && b <= 'Z' {
+                    p.serialization.push_byte(b + 32u8)
+                } else if b == ':' {
+                    return .Some(rem)
+                } else {
+                    p.serialization.clear()
+                    return .None
+                }
+            }
+            .None => {
+                if p.context == .Setter {
+                    return .Some(rem)
+                } else {
+                    p.serialization.clear()
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn parser_parse_with_scheme(
+    move p: Parser,
+    src: str,
+    cur: Cursor,
+    base_opt: Option<Url>
+) -> Url fails { ParseError } {
+    let scheme_end: u32 = to_u32_offset(p.serialization.len())?
+    let scheme_type: SchemeType = classify_scheme_bytes(p.serialization.view_of())
+    p.serialization.push_byte(':')
+
+    match scheme_type {
+        .File => {
+            let base_file: Option<Url> = match base_opt {
+                .Some(b) if b.scheme() == "file" => .Some(b.clone())
+                _ => .None
+            }
+            p.serialization.clear()
+            parser_parse_file(move p, src, cur, base_file)?
+        }
+        .SpecialNotFile => {
+            let (slashes_count, remaining): (u64, Cursor) = cursor_count_slashes(src, cur)
+            if base_opt is .Some(base_url) {
+                let s_bytes: [u8] = p.serialization.view_of()
+                let scheme_slice: [u8] = s_bytes[0u64..scheme_end.to_u64()]
+                if slashes_count < 2u64 && bytes_equal_str(scheme_slice, base_url.scheme()) {
+                    p.serialization.clear()
+                    return parser_parse_relative(move p, src, cur, scheme_type, base_url)?
+                }
+            }
+            parser_after_double_slash(move p, src, remaining, scheme_type, scheme_end)?
+        }
+        .NotSpecial => {
+            parser_parse_non_special(move p, src, cur, scheme_type, scheme_end)?
+        }
+    }
+}
+
+priv fn parser_parse_non_special(
+    move p: Parser,
+    src: str,
+    cur: Cursor,
+    scheme_type: SchemeType,
+    scheme_end: u32
+) -> Url fails { ParseError } {
+    if cursor_split_prefix_two(src, cur, '/', '/') is .Some(after_slashes) {
+        return parser_after_double_slash(move p, src, after_slashes, scheme_type, scheme_end)?
+    }
+    // Anarchist / opaque-path URL (no authority)
+    let path_start: u32 = to_u32_offset(p.serialization.len())?
+    let remaining: Cursor = if cursor_split_prefix_byte(src, cur, '/') is .Some(after_slash) {
+        p.serialization.push_byte('/')
+        let has_host: bool = false
+        parser_parse_path(mut p, scheme_type, mut has_host, path_start.to_u64(), src, after_slash)
+    } else {
+        parser_parse_cannot_be_a_base_path(mut p, src, cur)
+    }
+    parser_with_query_and_fragment(
+        move p,
+        scheme_type,
+        scheme_end,
+        path_start,
+        path_start,
+        path_start,
+        HostInternal.None,
+        .None,
+        path_start,
+        src,
+        remaining
+    )?
+}
+
+priv fn copy_base_before_fragment(base_url: Url) -> view str {
+    match base_url.fragment_start {
+        .Some(i) => base_url.serialization[0u64..i.to_u64()]
+        .None => base_url.serialization
+    }
+}
+
+priv fn copy_base_before_query(base_url: Url) -> view str {
+    match base_url.query_start {
+        .Some(i) => base_url.serialization[0u64..i.to_u64()]
+        .None => match base_url.fragment_start {
+            .Some(j) => base_url.serialization[0u64..j.to_u64()]
+            .None => base_url.serialization
+        }
+    }
+}
+
+priv fn parser_parse_file(
+    move p: Parser,
+    src: str,
+    cur: Cursor,
+    base_file: Option<Url>
+) -> Url fails { ParseError } {
+    let (first_opt, after_first): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    if first_opt == .Some('/') || first_opt == .Some('\\') {
+        // file slash state
+        let (next_opt, after_next): (Option<u8>, Cursor) = cursor_split_first_byte(src, after_first)
+        if next_opt == .Some('/') || next_opt == .Some('\\') {
+            // file host state
+            p.serialization.push_str("file://")
+            let scheme_end: u32 = 4u32
+            let host_start: u32 = 7u32
+            let (is_file_host, host, rem_after_host): (bool, HostInternal, Cursor) =
+                parser_parse_file_host(mut p, src, after_next)?
+            let host_end: u32 = to_u32_offset(p.serialization.len())?
+            let has_host: bool = !(host is .None)
+            let remaining: Cursor = if is_file_host {
+                parser_parse_path_start(mut p, .File, mut has_host, src, rem_after_host)
+            } else {
+                // Windows drive letter in file host position: jump directly to path state
+                let path_start_u64: u64 = p.serialization.len()
+                p.serialization.push_byte('/')
+                let (slash_opt, after_slash): (Option<u8>, Cursor) = cursor_split_first_byte(src, rem_after_host)
+                let rem_path: Cursor = if slash_opt == .Some('/') || slash_opt == .Some('\\') {
+                    after_slash
+                } else {
+                    rem_after_host
+                }
+                parser_parse_path(mut p, .File, mut has_host, path_start_u64, src, rem_path)
+            }
+            let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                parser_parse_query_and_fragment(mut p, .File, scheme_end, src, remaining)?
+            return Url {
+                serialization: p.serialization.finish()
+                scheme_end
+                username_end: host_start
+                host_start
+                host_end
+                host
+                port: .None
+                path_start: host_end
+                query_start
+                fragment_start
+            }
+        } else {
+            // Single leading `/` or `\` in file slash state (WHATWG §4.3)
+            p.serialization.push_str("file://")
+            let scheme_end: u32 = 4u32
+            let host_start: u64 = 7u64
+            let host_end: u64 = host_start
+            let host: HostInternal = .None
+            let starts_win_drive: bool = starts_with_windows_drive_letter_segment(src, after_first)
+            if base_file is .Some(b) {
+                // Step 2.1: Always copy base's host
+                if b.host_str() is .Some(hs) {
+                    p.serialization.push_str(hs)
+                    host_end = p.serialization.len()
+                    host = b.host
+                }
+                // Step 2.2: If input does not start with a Windows drive letter and
+                // base's path[0] is a normalized Windows drive letter, copy path[0].
+                if !starts_win_drive {
+                    let base_path: view str = b.path()
+                    if base_path.len() >= 3u64 && base_path.byte(0u64) == '/' {
+                        let seg_end: u64 = 1u64
+                        while seg_end < base_path.len() && base_path.byte(seg_end) != '/' {
+                            seg_end += 1u64
+                        }
+                        let first_seg: view str = base_path[1u64..seg_end]
+                        let first_bytes: [u8] = first_seg
+                        if is_normalized_windows_drive_letter_bytes(first_bytes) {
+                            p.serialization.push_byte('/')
+                            p.serialization.push_str(first_seg)
+                        }
+                    }
+                }
+            }
+            // Path state always starts with a separator `/` (creating `/` or `/C:/`)
+            p.serialization.push_byte('/')
+            let has_host: bool = !(host is .None)
+            let remaining: Cursor = parser_parse_path(mut p, .File, mut has_host, host_end, src, after_first)
+            let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                parser_parse_query_and_fragment(mut p, .File, scheme_end, src, remaining)?
+            let host_end_u32: u32 = to_u32_offset(host_end)?
+            return Url {
+                serialization: p.serialization.finish()
+                scheme_end
+                username_end: 7u32
+                host_start: 7u32
+                host_end: host_end_u32
+                host
+                port: .None
+                path_start: host_end_u32
+                query_start
+                fragment_start
+            }
+        }
+    }
+
+    // Non-slash start in file state
+    if base_file is .Some(base_url) {
+        match first_opt {
+            .None => {
+                p.serialization.push_str(copy_base_before_fragment(base_url))
+                return Url {
+                    serialization: p.serialization.finish()
+                    scheme_end: base_url.scheme_end
+                    username_end: base_url.username_end
+                    host_start: base_url.host_start
+                    host_end: base_url.host_end
+                    host: base_url.host
+                    port: base_url.port
+                    path_start: base_url.path_start
+                    query_start: base_url.query_start
+                    fragment_start: .None
+                }
+            }
+            .Some('?') => {
+                p.serialization.push_str(copy_base_before_query(base_url))
+                let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                    parser_parse_query_and_fragment(mut p, .File, base_url.scheme_end, src, cur)?
+                return Url {
+                    serialization: p.serialization.finish()
+                    scheme_end: base_url.scheme_end
+                    username_end: base_url.username_end
+                    host_start: base_url.host_start
+                    host_end: base_url.host_end
+                    host: base_url.host
+                    port: base_url.port
+                    path_start: base_url.path_start
+                    query_start
+                    fragment_start
+                }
+            }
+            .Some('#') => {
+                return parser_fragment_only(move p, base_url, src, cur)?
+            }
+            _ => {
+                if !starts_with_windows_drive_letter_segment(src, cur) {
+                    p.serialization.push_str(copy_base_before_query(base_url))
+                    parser_shorten_path(mut p, .File, base_url.path_start.to_u64())
+                    if p.serialization.len() == base_url.path_start.to_u64() {
+                        p.serialization.push_byte('/')
+                    }
+                    let has_host: bool = !(base_url.host is .None)
+                    let remaining: Cursor =
+                        parser_parse_path(mut p, .File, mut has_host, base_url.path_start.to_u64(), src, cur)
+                    return parser_with_query_and_fragment(
+                        move p,
+                        .File,
+                        base_url.scheme_end,
+                        base_url.username_end,
+                        base_url.host_start,
+                        base_url.host_end,
+                        base_url.host,
+                        base_url.port,
+                        base_url.path_start,
+                        src,
+                        remaining
+                    )?
+                } else {
+                    // WHATWG file state: keep base's host, clear path, then parse Windows drive letter path
+                    p.serialization.push_str("file://")
+                    let scheme_end: u32 = 4u32
+                    let host_start: u32 = 7u32
+                    if base_url.host_str() is .Some(hs) {
+                        p.serialization.push_str(hs)
+                    }
+                    let host_end: u32 = to_u32_offset(p.serialization.len())?
+                    p.serialization.push_byte('/')
+                    let has_host: bool = !(base_url.host is .None)
+                    let remaining: Cursor =
+                        parser_parse_path(mut p, .File, mut has_host, host_end.to_u64(), src, cur)
+                    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                        parser_parse_query_and_fragment(mut p, .File, scheme_end, src, remaining)?
+                    return Url {
+                        serialization: p.serialization.finish()
+                        scheme_end
+                        username_end: host_start
+                        host_start
+                        host_end
+                        host: base_url.host
+                        port: .None
+                        path_start: host_end
+                        query_start
+                        fragment_start
+                    }
+                }
+            }
+        }
+    }
+
+    // No file base URL: `file:foo` -> `file:///foo`
+    p.serialization.push_str("file:///")
+    let scheme_end: u32 = 4u32
+    let path_start: u32 = 7u32
+    let has_host: bool = false
+    let remaining: Cursor = parser_parse_path(mut p, .File, mut has_host, 7u64, src, cur)
+    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+        parser_parse_query_and_fragment(mut p, .File, scheme_end, src, remaining)?
+    Url {
+        serialization: p.serialization.finish()
+        scheme_end
+        username_end: path_start
+        host_start: path_start
+        host_end: path_start
+        host: .None
+        port: .None
+        path_start
+        query_start
+        fragment_start
+    }
+}
+
+priv fn parser_parse_relative(
+    move p: Parser,
+    src: str,
+    cur: Cursor,
+    scheme_type: SchemeType,
+    base_url: Url
+) -> Url fails { ParseError } {
+    let (first_opt, after_first): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    match first_opt {
+        .None => {
+            p.serialization.push_str(copy_base_before_fragment(base_url))
+            Url {
+                serialization: p.serialization.finish()
+                scheme_end: base_url.scheme_end
+                username_end: base_url.username_end
+                host_start: base_url.host_start
+                host_end: base_url.host_end
+                host: base_url.host
+                port: base_url.port
+                path_start: base_url.path_start
+                query_start: base_url.query_start
+                fragment_start: .None
+            }
+        }
+        .Some('?') => {
+            p.serialization.push_str(copy_base_before_query(base_url))
+            let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+                parser_parse_query_and_fragment(mut p, scheme_type, base_url.scheme_end, src, cur)?
+            Url {
+                serialization: p.serialization.finish()
+                scheme_end: base_url.scheme_end
+                username_end: base_url.username_end
+                host_start: base_url.host_start
+                host_end: base_url.host_end
+                host: base_url.host
+                port: base_url.port
+                path_start: base_url.path_start
+                query_start
+                fragment_start
+            }
+        }
+        .Some('#') => {
+            parser_fragment_only(move p, base_url, src, cur)?
+        }
+        .Some('/') => {
+            let next_opt: Option<u8> = cursor_peek_byte(src, after_first)
+            if scheme_type.is_special() && (next_opt == .Some('/') || next_opt == .Some('\\')) {
+                let (_, rem_after_slashes): (u64, Cursor) = cursor_count_slashes(src, cur)
+                let scheme_end: u32 = base_url.scheme_end
+                p.serialization.push_str_range(base_url.serialization, 0u64, scheme_end.to_u64() + 1u64)
+                return parser_after_double_slash(move p, src, rem_after_slashes, scheme_type, scheme_end)?
+            }
+            if !scheme_type.is_special() && next_opt == .Some('/') {
+                let (_, after_two): (Option<u8>, Cursor) = cursor_split_first_byte(src, after_first)
+                let scheme_end: u32 = base_url.scheme_end
+                p.serialization.push_str_range(base_url.serialization, 0u64, scheme_end.to_u64() + 1u64)
+                return parser_after_double_slash(move p, src, after_two, scheme_type, scheme_end)?
+            }
+            let path_start: u32 = base_url.path_start
+            p.serialization.push_str_range(base_url.serialization, 0u64, path_start.to_u64())
+            p.serialization.push_byte('/')
+            let has_host: bool = !(base_url.host is .None)
+            let remaining: Cursor =
+                parser_parse_path(mut p, scheme_type, mut has_host, path_start.to_u64(), src, after_first)
+            parser_with_query_and_fragment(
+                move p,
+                scheme_type,
+                base_url.scheme_end,
+                base_url.username_end,
+                base_url.host_start,
+                base_url.host_end,
+                base_url.host,
+                base_url.port,
+                base_url.path_start,
+                src,
+                remaining
+            )?
+        }
+        .Some('\\') if scheme_type.is_special() => {
+            let next_opt: Option<u8> = cursor_peek_byte(src, after_first)
+            if next_opt == .Some('/') || next_opt == .Some('\\') {
+                let (_, rem_after_slashes): (u64, Cursor) = cursor_count_slashes(src, cur)
+                let scheme_end: u32 = base_url.scheme_end
+                p.serialization.push_str_range(base_url.serialization, 0u64, scheme_end.to_u64() + 1u64)
+                return parser_after_double_slash(move p, src, rem_after_slashes, scheme_type, scheme_end)?
+            }
+            let path_start: u32 = base_url.path_start
+            p.serialization.push_str_range(base_url.serialization, 0u64, path_start.to_u64())
+            p.serialization.push_byte('/')
+            let has_host: bool = !(base_url.host is .None)
+            let remaining: Cursor =
+                parser_parse_path(mut p, scheme_type, mut has_host, path_start.to_u64(), src, after_first)
+            parser_with_query_and_fragment(
+                move p,
+                scheme_type,
+                base_url.scheme_end,
+                base_url.username_end,
+                base_url.host_start,
+                base_url.host_end,
+                base_url.host,
+                base_url.port,
+                base_url.path_start,
+                src,
+                remaining
+            )?
+        }
+        _ => {
+            p.serialization.push_str(copy_base_before_query(base_url))
+            parser_pop_path(mut p, scheme_type, base_url.path_start.to_u64())
+            if p.serialization.len() == base_url.path_start.to_u64()
+                && (scheme_type.is_special() || !cursor_is_empty(src, cur))
+            {
+                p.serialization.push_byte('/')
+            }
+            let has_host: bool = !(base_url.host is .None)
+            let remaining: Cursor =
+                parser_parse_path(mut p, scheme_type, mut has_host, base_url.path_start.to_u64(), src, cur)
+            parser_with_query_and_fragment(
+                move p,
+                scheme_type,
+                base_url.scheme_end,
+                base_url.username_end,
+                base_url.host_start,
+                base_url.host_end,
+                base_url.host,
+                base_url.port,
+                base_url.path_start,
+                src,
+                remaining
+            )?
+        }
+    }
+}
+
+priv fn parser_after_double_slash(
+    move p: Parser,
+    src: str,
+    cur: Cursor,
+    scheme_type: SchemeType,
+    scheme_end: u32
+) -> Url fails { ParseError } {
+    p.serialization.push_byte('/')
+    p.serialization.push_byte('/')
+
+    // Authority state (userinfo)
+    let before_authority: u64 = p.serialization.len()
+    let (username_end, rem_after_user): (u32, Cursor) = parser_parse_userinfo(mut p, src, cur, scheme_type)?
+    let has_authority_creds: bool = before_authority != p.serialization.len()
+
+    // Host and port state
+    let host_start: u32 = to_u32_offset(p.serialization.len())?
+    let (host_end, host, port, rem_after_host): (u32, HostInternal, Option<u16>, Cursor) =
+        parser_parse_host_and_port(mut p, src, rem_after_user, scheme_end, scheme_type)?
+    if (host is .None) && has_authority_creds {
+        fail ParseError.EmptyHost
+    }
+
+    // Path state
+    let path_start: u32 = to_u32_offset(p.serialization.len())?
+    let has_host: bool = !(host is .None)
+    let remaining: Cursor = parser_parse_path_start(mut p, scheme_type, mut has_host, src, rem_after_host)
+    parser_with_query_and_fragment(
+        move p,
+        scheme_type,
+        scheme_end,
+        username_end,
+        host_start,
+        host_end,
+        host,
+        port,
+        path_start,
+        src,
+        remaining
+    )?
+}
+
+priv fn parser_parse_userinfo(
+    mut p: Parser,
+    src: str,
+    cur: Cursor,
+    scheme_type: SchemeType
+) -> (u32, Cursor) fails { ParseError } {
+    let scan: Cursor = cur
+    let last_at_chars: u64 = 0u64
+    let found_at: bool = false
+    let after_last_at: Cursor = cur
+    let char_count: u64 = 0u64
+
+    loop {
+        match cursor_next_scalar(src, scan) {
+            .None => break
+            .Some((cp, _, _, next)) => {
+                scan = next
+                if cp == '@' {
+                    found_at = true
+                    last_at_chars = char_count
+                    after_last_at = next
+                } else if cp == '/' || cp == '?' || cp == '#' || (scheme_type.is_special() && cp == '\\') {
+                    break
+                }
+                char_count += 1u64
+            }
+        }
+    }
+
+    if !found_at {
+        return (to_u32_offset(p.serialization.len())?, cur)
+    }
+
+    match cursor_peek_byte(src, after_last_at) {
+        .None => fail ParseError.EmptyHost
+        .Some('/') | .Some('?') | .Some('#') => fail ParseError.EmptyHost
+        .Some('\\') if scheme_type.is_special() => fail ParseError.EmptyHost
+        _ => {}
+    }
+
+    if last_at_chars == 0u64 {
+        return (to_u32_offset(p.serialization.len())?, after_last_at)
+    }
+
+    let walk: Cursor = cur
+    let remaining_chars: u64 = last_at_chars
+    let username_end_opt: Option<u32> = .None
+    let has_password: bool = false
+    let has_username: bool = false
+
+    while remaining_chars > 0u64 {
+        let .Some((cp, b_start, b_end, next)) = cursor_next_scalar(src, walk) else { break }
+        walk = next
+        remaining_chars -= 1u64
+        if cp == ':' && username_end_opt.is_none() {
+            username_end_opt = .Some(to_u32_offset(p.serialization.len())?)
+            if remaining_chars > 0u64 {
+                p.serialization.push_byte(':')
+                has_password = true
+            }
+        } else {
+            if !has_password {
+                has_username = true
+            }
+            let slice: view str = src[b_start..b_end]
+            utf8_percent_encode_into(slice, USERINFO, mut p.serialization)
+        }
+    }
+
+    let username_end: u32 = match username_end_opt {
+        .Some(u) => u
+        .None => to_u32_offset(p.serialization.len())?
+    }
+    if has_username || has_password {
+        p.serialization.push_byte('@')
+    }
+    (username_end, after_last_at)
+}
+
+priv fn scan_host_token(src: str, cur: Cursor, scheme_type: SchemeType) -> (str, Cursor) {
+    let walk: Cursor = cur
+    let inside_brackets: bool = false
+    let buf: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    loop {
+        match cursor_next_scalar(src, walk) {
+            .None => break
+            .Some((cp, b_start, b_end, next)) => {
+                if cp == ':' && !inside_brackets {
+                    break
+                }
+                if cp == '/' || cp == '?' || cp == '#' || (scheme_type.is_special() && cp == '\\') {
+                    break
+                }
+                if cp == '[' {
+                    inside_brackets = true
+                } else if cp == ']' {
+                    inside_brackets = false
+                }
+                buf.push_str_range(src, b_start, b_end - b_start)
+                walk = next
+            }
+        }
+    }
+    (buf.finish(), walk)
+}
+
+priv fn scan_file_host_token(src: str, cur: Cursor) -> (bool, str, Cursor) {
+    let walk: Cursor = cur
+    let buf: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    loop {
+        match cursor_next_scalar(src, walk) {
+            .None => break
+            .Some((cp, b_start, b_end, next)) => {
+                if cp == '/' || cp == '\\' || cp == '?' || cp == '#' {
+                    break
+                }
+                buf.push_str_range(src, b_start, b_end - b_start)
+                walk = next
+            }
+        }
+    }
+    let host_str: str = buf.finish()
+    let h_bytes: [u8] = host_str
+    if is_windows_drive_letter_bytes(h_bytes) {
+        return (false, "", cur)
+    }
+    (true, move host_str, walk)
+}
+
+priv fn parse_host_cursor(src: str, cur: Cursor, scheme_type: SchemeType) -> (Host, Cursor) fails { ParseError } {
+    if scheme_type.is_file() {
+        let (_, host_str, rem): (bool, str, Cursor) = scan_file_host_token(src, cur)
+        if host_str.is_empty() {
+            return (Host.Domain(""), rem)
+        }
+        let parsed: Host = Host.parse(host_str)?
+        match parsed {
+            .Domain(d) if d == "localhost" => return (Host.Domain(""), rem)
+            _ => return (move parsed, rem)
+        }
+    }
+    let (host_str, rem): (str, Cursor) = scan_host_token(src, cur, scheme_type)
+    if scheme_type == .SpecialNotFile && host_str.is_empty() {
+        fail ParseError.EmptyHost
+    }
+    if !scheme_type.is_special() {
+        let host: Host = parse_opaque_host_internal(host_str)?
+        return (move host, rem)
+    }
+    let host: Host = Host.parse(host_str)?
+    (move host, rem)
+}
+
+priv fn parser_parse_file_host(mut p: Parser, src: str, cur: Cursor) -> (bool, HostInternal, Cursor) fails { ParseError } {
+    let (is_file_host, host_str, rem): (bool, str, Cursor) = scan_file_host_token(src, cur)
+    if !is_file_host {
+        return (false, HostInternal.None, rem)
+    }
+    if host_str.is_empty() {
+        return (true, HostInternal.None, rem)
+    }
+    let parsed: Host = Host.parse(host_str)?
+    match parsed {
+        .Domain(d) if d == "localhost" => (true, HostInternal.None, rem)
+        _ => {
+            parsed.write_into(mut p.serialization)
+            (true, host_to_internal(parsed), rem)
+        }
+    }
+}
+
+priv fn parse_port_cursor(
+    src: str,
+    cur: Cursor,
+    scheme_default: Option<u16>,
+    context: ParseContext
+) -> (Option<u16>, Cursor) fails { ParseError } {
+    let walk: Cursor = cur
+    let port: u64 = 0u64
+    let has_any_digit: bool = false
+    loop {
+        let (first_opt, next): (Option<u8>, Cursor) = cursor_split_first_byte(src, walk)
+        match first_opt {
+            .Some(b) if b >= '0' && b <= '9' => {
+                port = port * 10u64 + (b - '0').to_u64()
+                if port > 65535u64 {
+                    fail ParseError.InvalidPort
+                }
+                has_any_digit = true
+                walk = next
+            }
+            .Some(b) => {
+                if context == .UrlParser
+                    && b != '/' && b != '?' && b != '#'
+                    && !(b == '\\' && scheme_default.is_some())
+                {
+                    fail ParseError.InvalidPort
+                }
+                break
+            }
+            .None => break
+        }
+    }
+    if !has_any_digit && context == .Setter && !cursor_is_empty(src, walk) {
+        fail ParseError.InvalidPort
+    }
+    let opt_port: Option<u16> = if !has_any_digit {
+        .None
+    } else {
+        let p16: u16 = port.to_u16()
+        if scheme_default == .Some(p16) { .None } else { .Some(p16) }
+    }
+    (opt_port, walk)
+}
+
+priv fn parser_parse_host_and_port(
+    mut p: Parser,
+    src: str,
+    cur: Cursor,
+    scheme_end: u32,
+    scheme_type: SchemeType
+) -> (u32, HostInternal, Option<u16>, Cursor) fails { ParseError } {
+    let (host, rem_after_host): (Host, Cursor) = parse_host_cursor(src, cur, scheme_type)?
+    host.write_into(mut p.serialization)
+    let host_end: u32 = to_u32_offset(p.serialization.len())?
+    let host_is_empty_domain: bool = match host {
+        .Domain(d) => d.is_empty()
+        _ => false
+    }
+    if host_is_empty_domain {
+        if cursor_starts_with_byte(src, rem_after_host, ':') || scheme_type.is_special() {
+            fail ParseError.EmptyHost
+        }
+    }
+
+    let (port, remaining): (Option<u16>, Cursor) =
+        if cursor_split_prefix_byte(src, rem_after_host, ':') is .Some(after_colon) {
+            let s_bytes: [u8] = p.serialization.view_of()
+            let def_port: Option<u16> = default_port_bytes(s_bytes[0u64..scheme_end.to_u64()])
+            let (parsed_port, rem_after_port): (Option<u16>, Cursor) =
+                parse_port_cursor(src, after_colon, def_port, p.context)?
+            if parsed_port is .Some(port_num) {
+                p.serialization.push_byte(':')
+                p.serialization.push_u64(port_num.to_u64())
+            }
+            (parsed_port, rem_after_port)
+        } else {
+            (.None, rem_after_host)
+        }
+    (host_end, host_to_internal(host), port, remaining)
+}
+
+priv fn parser_parse_path_start(
+    mut p: Parser,
+    scheme_type: SchemeType,
+    mut has_host: bool,
+    src: str,
+    cur: Cursor
+) -> Cursor {
+    let path_start: u64 = p.serialization.len()
+    let (first_opt, after_first): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    if scheme_type.is_special() {
+        if p.serialization.len() == path_start || !parser_ends_with_byte(p, '/') {
+            p.serialization.push_byte('/')
+            if first_opt == .Some('/') || first_opt == .Some('\\') {
+                return parser_parse_path(mut p, scheme_type, mut has_host, path_start, src, after_first)
+            }
+        }
+        return parser_parse_path(mut p, scheme_type, mut has_host, path_start, src, cur)
+    }
+    if p.context == .UrlParser && (first_opt == .Some('?') || first_opt == .Some('#')) {
+        return cur
+    }
+    if first_opt.is_some() && first_opt != .Some('/') {
+        p.serialization.push_byte('/')
+    }
+    if first_opt == .Some('/') {
+        p.serialization.push_byte('/')
+        return parser_parse_path(mut p, scheme_type, mut has_host, path_start, src, after_first)
+    }
+    parser_parse_path(mut p, scheme_type, mut has_host, path_start, src, cur)
+}
+
+priv fn is_single_dot_segment(seg: [u8]) -> bool {
+    if seg.len() == 1u64 {
+        seg[0u64] == '.'
+    } else if seg.len() == 3u64 {
+        seg[0u64] == '%' && seg[1u64] == '2' && (seg[2u64] == 'e' || seg[2u64] == 'E')
+    } else {
+        false
+    }
+}
+
+priv fn is_dot_atom(seg: [u8], at: u64, end: u64) -> Option<u64> {
+    if at < end && seg[at] == '.' {
+        .Some(at + 1u64)
+    } else if at + 3u64 <= end && seg[at] == '%' && seg[at + 1u64] == '2' && (seg[at + 2u64] == 'e' || seg[at + 2u64] == 'E') {
+        .Some(at + 3u64)
+    } else {
+        .None
+    }
+}
+
+priv fn is_double_dot_segment(seg: [u8]) -> bool {
+    let n: u64 = seg.len()
+    if is_dot_atom(seg, 0u64, n) is .Some(after_first) {
+        if is_dot_atom(seg, after_first, n) is .Some(after_second) {
+            return after_second == n
+        }
+    }
+    false
+}
+
+priv fn parser_last_slash_can_be_removed(p: Parser, path_start: u64, scheme_type: SchemeType) -> bool {
+    let len: u64 = p.serialization.len()
+    if len == 0u64 {
+        return false
+    }
+    let last_slash: u64 = len - 1u64
+    if last_slash <= path_start {
+        return false
+    }
+    let bytes: [u8] = p.serialization.view_of()
+    let idx: u64 = last_slash
+    let found_slash: Option<u64> = .None
+    while idx > path_start {
+        idx -= 1u64
+        if bytes[idx] == '/' {
+            found_slash = .Some(idx - path_start)
+            break
+        }
+    }
+    match found_slash {
+        .Some(slash_rel) => {
+            if scheme_type.is_file() && slash_rel == 0u64 {
+                let seg: [u8] = bytes[(path_start + 1u64)..last_slash]
+                !is_normalized_windows_drive_letter_bytes(seg)
+            } else {
+                true
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn parser_shorten_path(mut p: Parser, scheme_type: SchemeType, path_start: u64) {
+    let len: u64 = p.serialization.len()
+    if len == path_start {
+        return
+    }
+    if scheme_type.is_file() && len > path_start {
+        let bytes: [u8] = p.serialization.view_of()
+        if bytes[path_start] == '/' && is_normalized_windows_drive_letter_bytes(bytes[(path_start + 1u64)..len]) {
+            return
+        }
+    }
+    parser_pop_path(mut p, scheme_type, path_start)
+}
+
+priv fn parser_pop_path(mut p: Parser, scheme_type: SchemeType, path_start: u64) {
+    let len: u64 = p.serialization.len()
+    if len <= path_start {
+        return
+    }
+    let bytes: [u8] = p.serialization.view_of()
+    let idx: u64 = len
+    let found: Option<u64> = .None
+    while idx > path_start {
+        idx -= 1u64
+        if bytes[idx] == '/' {
+            found = .Some(idx)
+            break
+        }
+    }
+    let .Some(slash_abs) = found else { return }
+    let seg_start: u64 = slash_abs + 1u64
+    if scheme_type.is_file() && seg_start == path_start + 1u64 {
+        let seg: [u8] = bytes[seg_start..len]
+        if is_normalized_windows_drive_letter_bytes(seg) {
+            return
+        }
+    }
+    p.serialization.truncate(seg_start)
+}
+
+priv fn parser_push_path_chunk(mut p: Parser, src: str, start: u64, end: u64, scheme_type: SchemeType) {
+    if start >= end {
+        return
+    }
+    let chunk: view str = src[start..end]
+    if p.context == .PathSegmentSetter {
+        let set: AsciiSet = if scheme_type.is_special() { SPECIAL_PATH_SEGMENT } else { PATH_SEGMENT }
+        utf8_percent_encode_into(chunk, set, mut p.serialization)
+    } else {
+        utf8_percent_encode_into(chunk, PATH, mut p.serialization)
+    }
+}
+
+priv fn parser_parse_path(
+    mut p: Parser,
+    scheme_type: SchemeType,
+    mut has_host: bool,
+    path_start: u64,
+    src: str,
+    cur: Cursor
+) -> Cursor {
+    let pos: u64 = cur.pos
+    let end: u64 = cur.end
+    loop {
+        let seg_start: u64 = p.serialization.len()
+        let ends_with_slash: bool = false
+        let chunk_start: u64 = pos
+
+        loop {
+            if pos >= end {
+                parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                break
+            }
+            let b0: u8 = src.byte(pos)
+            if is_tab_or_newline(b0) {
+                parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                pos += 1u64
+                chunk_start = pos
+                continue
+            }
+            if b0 == '/' && p.context != .PathSegmentSetter {
+                parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                p.serialization.push_byte('/')
+                pos += 1u64
+                ends_with_slash = true
+                break
+            }
+            if b0 == '\\' && p.context != .PathSegmentSetter && scheme_type.is_special() {
+                parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                p.serialization.push_byte('/')
+                pos += 1u64
+                ends_with_slash = true
+                break
+            }
+            if (b0 == '?' || b0 == '#') && p.context == .UrlParser {
+                parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                break
+            }
+            if scheme_type.is_file() && seg_start > path_start {
+                let sbytes: [u8] = p.serialization.view_of()
+                if sbytes[path_start] == '/' && is_normalized_windows_drive_letter_bytes(sbytes[(path_start + 1u64)..seg_start]) {
+                    parser_push_path_chunk(mut p, src, chunk_start, pos, scheme_type)
+                    chunk_start = pos
+                    p.serialization.push_byte('/')
+                    seg_start += 1u64
+                }
+            }
+            let slen: u64 = std.text.scalar_len(b0)
+            pos += if pos + slen <= end { slen } else { end - pos }
+        }
+
+        let total_len: u64 = p.serialization.len()
+        let seg_end: u64 = if ends_with_slash && total_len > 0u64 { total_len - 1u64 } else { total_len }
+        let sbytes: [u8] = p.serialization.view_of()
+        let seg: [u8] = sbytes[seg_start..seg_end]
+
+        if is_double_dot_segment(seg) {
+            p.serialization.truncate(seg_start)
+            if parser_ends_with_byte(p, '/') && parser_last_slash_can_be_removed(p, path_start, scheme_type) {
+                let cur_len: u64 = p.serialization.len()
+                p.serialization.truncate(cur_len - 1u64)
+            }
+            parser_shorten_path(mut p, scheme_type, path_start)
+            if ends_with_slash && !parser_ends_with_byte(p, '/') {
+                p.serialization.push_byte('/')
+            }
+        } else if is_single_dot_segment(seg) {
+            p.serialization.truncate(seg_start)
+            if !parser_ends_with_byte(p, '/') {
+                p.serialization.push_byte('/')
+            }
+        } else if scheme_type.is_file() && seg_start == path_start + 1u64 && is_windows_drive_letter_bytes(seg) {
+            let drive_letter: u8 = seg[0u64]
+            p.serialization.truncate(seg_start)
+            p.serialization.push_byte(drive_letter)
+            p.serialization.push_byte(':')
+            if ends_with_slash {
+                p.serialization.push_byte('/')
+            }
+            if has_host {
+                has_host = false
+            }
+        }
+
+        if !ends_with_slash {
+            break
+        }
+    }
+    Cursor { pos, end }
+}
+
+/// Parses an opaque (cannot-be-a-base) path using `CONTROLS` encode set.
+/// Per WHATWG §4.3 opaque path state, a trailing space immediately preceding `?` or `#`
+/// is encoded as `%20`.
+priv fn parser_parse_cannot_be_a_base_path(mut p: Parser, src: str, cur: Cursor) -> Cursor {
+    let walk: Cursor = cur
+    loop {
+        match cursor_next_scalar(src, walk) {
+            .None => return walk
+            .Some((cp, b_start, b_end, next)) => {
+                if (cp == '?' || cp == '#') && p.context == .UrlParser {
+                    return walk
+                }
+                walk = next
+                if cp == ' ' && p.context == .UrlParser {
+                    match cursor_peek_byte(src, walk) {
+                        .Some('?') | .Some('#') => {
+                            p.serialization.push_str("%20")
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+                let slice: view str = src[b_start..b_end]
+                utf8_percent_encode_into(slice, CONTROLS, mut p.serialization)
+            }
+        }
+    }
+}
+
+priv fn parser_with_query_and_fragment(
+    move p: Parser,
+    scheme_type: SchemeType,
+    scheme_end: u32,
+    username_end: u32,
+    host_start: u32,
+    host_end: u32,
+    host: HostInternal,
+    port: Option<u16>,
+    path_start_in: u32,
+    src: str,
+    remaining: Cursor
+) -> Url fails { ParseError } {
+    let path_start: u32 = path_start_in
+    let scheme_end_u64: u64 = scheme_end.to_u64()
+    let path_start_u64: u64 = path_start.to_u64()
+
+    // Anarchist URL `/.` prefix invariant
+    let need_insert_dot: bool = false
+    let need_remove_dot: bool = false
+    {
+        let sbytes: [u8] = p.serialization.view_of()
+        let slen: u64 = sbytes.len()
+        if path_start_u64 == scheme_end_u64 + 1u64 {
+            if slen >= path_start_u64 + 2u64 && sbytes[path_start_u64] == '/' && sbytes[path_start_u64 + 1u64] == '/' {
+                need_insert_dot = true
+            }
+        } else if path_start_u64 == scheme_end_u64 + 3u64
+            && slen >= path_start_u64
+            && sbytes[scheme_end_u64] == ':'
+            && sbytes[scheme_end_u64 + 1u64] == '/'
+            && sbytes[scheme_end_u64 + 2u64] == '.'
+        {
+            let has_double_slash: bool = slen >= path_start_u64 + 2u64
+                && sbytes[path_start_u64] == '/'
+                && sbytes[path_start_u64 + 1u64] == '/'
+            if !has_double_slash {
+                need_remove_dot = true
+            }
+        }
+    }
+
+    if need_insert_dot {
+        let full: str = p.serialization.finish()
+        let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len() + 2u64)
+        rebuilt.push_str_range(full, 0u64, path_start_u64)
+        rebuilt.push_str("/.")
+        rebuilt.push_str_range(full, path_start_u64, full.len() - path_start_u64)
+        p.serialization = move rebuilt
+        path_start += 2u32
+    } else if need_remove_dot {
+        let full: str = p.serialization.finish()
+        let rebuilt: std.text.Builder = std.text.Builder.with_capacity(full.len())
+        rebuilt.push_str_range(full, 0u64, scheme_end_u64 + 1u64)
+        rebuilt.push_str_range(full, path_start_u64, full.len() - path_start_u64)
+        p.serialization = move rebuilt
+        path_start -= 2u32
+    }
+
+    let (query_start, fragment_start): (Option<u32>, Option<u32>) =
+        parser_parse_query_and_fragment(mut p, scheme_type, scheme_end, src, remaining)?
+    Url {
+        serialization: p.serialization.finish()
+        scheme_end
+        username_end
+        host_start
+        host_end
+        host
+        port
+        path_start
+        query_start
+        fragment_start
+    }
+}
+
+priv fn parser_parse_query_and_fragment(
+    mut p: Parser,
+    scheme_type: SchemeType,
+    scheme_end: u32,
+    src: str,
+    cur: Cursor
+) -> (Option<u32>, Option<u32>) fails { ParseError } {
+    let (first_opt, next): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    let walk: Cursor = next
+    let query_start: Option<u32> = .None
+    match first_opt {
+        .None => return (.None, .None)
+        .Some('#') => {}
+        .Some('?') => {
+            query_start = .Some(to_u32_offset(p.serialization.len())?)
+            p.serialization.push_byte('?')
+            match parser_parse_query(mut p, scheme_type, scheme_end, src, walk) {
+                .Some(after_hash) => {
+                    walk = after_hash
+                }
+                .None => return (query_start, .None)
+            }
+        }
+        _ => return (.None, .None)
+    }
+
+    let fragment_start: u32 = to_u32_offset(p.serialization.len())?
+    p.serialization.push_byte('#')
+    parser_parse_fragment(mut p, src, walk)
+    (query_start, .Some(fragment_start))
+}
+
+priv fn parser_parse_query(
+    mut p: Parser,
+    scheme_type: SchemeType,
+    _scheme_end: u32,
+    src: str,
+    cur: Cursor
+) -> Option<Cursor> {
+    let set: AsciiSet = if scheme_type.is_special() { SPECIAL_QUERY } else { QUERY }
+    let pos: u64 = cur.pos
+    let end: u64 = cur.end
+    let chunk_start: u64 = pos
+    while pos < end {
+        let b: u8 = src.byte(pos)
+        if is_tab_or_newline(b) {
+            if pos > chunk_start {
+                utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
+            }
+            pos += 1u64
+            chunk_start = pos
+        } else if b == '#' && p.context == .UrlParser {
+            if pos > chunk_start {
+                utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
+            }
+            return .Some(Cursor { pos: pos + 1u64, end })
+        } else {
+            pos += 1u64
+        }
+    }
+    if pos > chunk_start {
+        utf8_percent_encode_into(src[chunk_start..pos], set, mut p.serialization)
+    }
+    .None
+}
+
+priv fn parser_fragment_only(move p: Parser, base_url: Url, src: str, cur: Cursor) -> Url fails { ParseError } {
+    let before: view str = copy_base_before_fragment(base_url)
+    let frag_start: u32 = to_u32_offset(before.len())?
+    p.serialization.push_str(before)
+    p.serialization.push_byte('#')
+    let (_, after_hash): (Option<u8>, Cursor) = cursor_split_first_byte(src, cur)
+    parser_parse_fragment(mut p, src, after_hash)
+    Url {
+        serialization: p.serialization.finish()
+        scheme_end: base_url.scheme_end
+        username_end: base_url.username_end
+        host_start: base_url.host_start
+        host_end: base_url.host_end
+        host: base_url.host
+        port: base_url.port
+        path_start: base_url.path_start
+        query_start: base_url.query_start
+        fragment_start: .Some(frag_start)
+    }
+}
+
+priv fn parser_parse_fragment(mut p: Parser, src: str, cur: Cursor) {
+    let pos: u64 = cur.pos
+    let end: u64 = cur.end
+    let chunk_start: u64 = pos
+    while pos < end {
+        let b: u8 = src.byte(pos)
+        if is_tab_or_newline(b) {
+            if pos > chunk_start {
+                utf8_percent_encode_into(src[chunk_start..pos], FRAGMENT, mut p.serialization)
+            }
+            pos += 1u64
+            chunk_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if pos > chunk_start {
+        utf8_percent_encode_into(src[chunk_start..pos], FRAGMENT, mut p.serialization)
+    }
+}

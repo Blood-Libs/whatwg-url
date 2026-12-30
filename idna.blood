@@ -1,0 +1,828 @@
+/// RFC 3492 Punycode and UTS #46 / WHATWG IDNA domain processing in pure Blood.
+///
+/// Implements Bootstring Punycode (`punycode_encode`, `punycode_decode`) with strict
+/// RFC 3492 overflow checks, plus NonTransitional UTS #46 label mapping, label-separator
+/// normalization, basic NFC composition for Latin diacritics, `xn--` validation, and
+/// WHATWG forbidden domain code point enforcement (`domain_to_ascii`, `domain_to_unicode`).
+namespace whatwg_url
+
+// RFC 3492 Bootstring parameters for Punycode
+priv const PUNY_BASE: u64 = 36u64
+priv const PUNY_T_MIN: u64 = 1u64
+priv const PUNY_T_MAX: u64 = 26u64
+priv const PUNY_SKEW: u64 = 38u64
+priv const PUNY_DAMP: u64 = 700u64
+priv const PUNY_INITIAL_BIAS: u64 = 72u64
+priv const PUNY_INITIAL_N: u64 = 0x80u64
+priv const PUNY_U32_MAX: u64 = 0xffff_ffffu64
+priv const PUNY_DECODE_MAX_LEN: u64 = 2000u64
+priv const PUNY_ENCODE_MAX_LEN: u64 = 1000u64
+
+@inline
+priv fn punycode_adapt(delta: u64, num_points: u64, first_time: bool) -> u64 {
+    let d: u64 = if first_time { delta / PUNY_DAMP } else { delta / 2u64 }
+    d += d / num_points
+    let k: u64 = 0u64
+    let limit: u64 = ((PUNY_BASE - PUNY_T_MIN) * PUNY_T_MAX) / 2u64
+    while d > limit {
+        d /= PUNY_BASE - PUNY_T_MIN
+        k += PUNY_BASE
+    }
+    k + (((PUNY_BASE - PUNY_T_MIN + 1u64) * d) / (d + PUNY_SKEW))
+}
+
+@inline
+priv fn punycode_value_to_digit(v: u64) -> u8 {
+    if v < 26u64 {
+        (97u64 + v).to_u8()
+    } else {
+        (48u64 + (v - 26u64)).to_u8()
+    }
+}
+
+@inline
+priv fn punycode_digit_value(b: u8) -> Option<u64> {
+    if b >= 'a' && b <= 'z' {
+        .Some((b - 'a').to_u64())
+    } else if b >= 'A' && b <= 'Z' {
+        .Some((b - 'A').to_u64())
+    } else if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64() + 26u64)
+    } else {
+        .None
+    }
+}
+
+/// Encodes a slice of Unicode scalar values into RFC 3492 Punycode, appending ASCII bytes to `out`.
+pub fn punycode_encode_scalars(scalars: [u32], mut out: std.text.Builder) fails { ParseError } {
+    let input_len: u64 = scalars.len()
+    if input_len > PUNY_U32_MAX {
+        fail ParseError.IdnaError
+    }
+    let basic_len: u64 = 0u64
+    for i in 0u64..input_len {
+        let c: u32 = scalars[i]
+        if c < 0x80u32 {
+            out.push_byte(c.to_u8())
+            basic_len += 1u64
+        }
+    }
+    if basic_len > 0u64 {
+        out.push_byte('-')
+    }
+
+    let code_point: u64 = PUNY_INITIAL_N
+    let delta: u64 = 0u64
+    let bias: u64 = PUNY_INITIAL_BIAS
+    let processed: u64 = basic_len
+
+    while processed < input_len {
+        // Find minimum scalar >= code_point
+        let min_cp: u64 = 0x11_0000u64
+        for i in 0u64..input_len {
+            let c: u64 = scalars[i].to_u64()
+            if c >= code_point && c < min_cp {
+                min_cp = c
+            }
+        }
+        let cp_diff: u64 = min_cp - code_point
+        let h_plus_one: u64 = processed + 1u64
+        if cp_diff > (PUNY_U32_MAX - delta) / h_plus_one {
+            fail ParseError.IdnaError
+        }
+        delta += cp_diff * h_plus_one
+        code_point = min_cp
+
+        for i in 0u64..input_len {
+            let c: u64 = scalars[i].to_u64()
+            if c < code_point {
+                if delta >= PUNY_U32_MAX {
+                    fail ParseError.IdnaError
+                }
+                delta += 1u64
+            } else if c == code_point {
+                let q: u64 = delta
+                let k: u64 = PUNY_BASE
+                loop {
+                    let t: u64 = if k <= bias {
+                        PUNY_T_MIN
+                    } else if k >= bias + PUNY_T_MAX {
+                        PUNY_T_MAX
+                    } else {
+                        k - bias
+                    }
+                    if q < t {
+                        break
+                    }
+                    let digit_val: u64 = t + ((q - t) % (PUNY_BASE - t))
+                    out.push_byte(punycode_value_to_digit(digit_val))
+                    q = (q - t) / (PUNY_BASE - t)
+                    k += PUNY_BASE
+                }
+                out.push_byte(punycode_value_to_digit(q))
+                bias = punycode_adapt(delta, processed + 1u64, processed == basic_len)
+                delta = 0u64
+                processed += 1u64
+            }
+        }
+        delta += 1u64
+        code_point += 1u64
+    }
+}
+
+/// Encodes a Unicode `str` to RFC 3492 Punycode (without the `"xn--"` ACE prefix).
+pub fn punycode_encode(input: str) -> str fails { ParseError } {
+    let scalars: Vec<u32> = Vec.with_capacity<u32>(input.len())
+    let pos: u64 = 0u64
+    let n: u64 = input.len()
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(input, pos)
+        let cp: u32 = dec.c
+        scalars.push(cp)
+        pos += dec.len
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(input.len() + 8u64)
+    punycode_encode_scalars(scalars.view_of(), mut out)?
+    out.finish()
+}
+
+/// Decodes RFC 3492 Punycode ASCII bytes into Unicode scalar values.
+pub fn punycode_decode_scalars(input: [u8]) -> Vec<u32> fails { ParseError } {
+    let n: u64 = input.len()
+    let delim: Option<u64> = .None
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        if input[idx] == '-' {
+            delim = .Some(idx)
+            break
+        }
+    }
+
+    let base_end: u64 = 0u64
+    let enc_start: u64 = 0u64
+    if delim is .Some(d) {
+        if d == 0u64 {
+            // Leading delimiter with no basic code points is invalid per RFC 3492 / rust-url.
+            fail ParseError.IdnaError
+        }
+        base_end = d
+        enc_start = d + 1u64
+    }
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for j in 0u64..base_end {
+        let b: u8 = input[j]
+        if b >= 0x80u8 {
+            fail ParseError.IdnaError
+        }
+        out.push(b.to_u32())
+    }
+
+    let code_point: u64 = PUNY_INITIAL_N
+    let bias: u64 = PUNY_INITIAL_BIAS
+    let i: u64 = 0u64
+    let pos: u64 = enc_start
+
+    while pos < n {
+        let prev_i: u64 = i
+        let weight: u64 = 1u64
+        let k: u64 = PUNY_BASE
+
+        loop {
+            if pos >= n {
+                fail ParseError.IdnaError
+            }
+            let b: u8 = input[pos]
+            pos += 1u64
+            let .Some(digit) = punycode_digit_value(b) else {
+                fail ParseError.IdnaError
+            }
+            if digit > 0u64 && weight > (PUNY_U32_MAX - i) / digit {
+                fail ParseError.IdnaError
+            }
+            i += digit * weight
+            let t: u64 = if k <= bias {
+                PUNY_T_MIN
+            } else if k >= bias + PUNY_T_MAX {
+                PUNY_T_MAX
+            } else {
+                k - bias
+            }
+            if digit < t {
+                break
+            }
+            let factor: u64 = PUNY_BASE - t
+            if weight > PUNY_U32_MAX / factor {
+                fail ParseError.IdnaError
+            }
+            weight *= factor
+            k += PUNY_BASE
+        }
+
+        let len_plus_one: u64 = out.len() + 1u64
+        bias = punycode_adapt(i - prev_i, len_plus_one, prev_i == 0u64)
+        let cp_inc: u64 = i / len_plus_one
+        if cp_inc > 0x10_FFFFu64 || code_point + cp_inc > 0x10_FFFFu64 {
+            fail ParseError.IdnaError
+        }
+        code_point += cp_inc
+        if code_point >= 0xD800u64 && code_point <= 0xDFFFu64 {
+            fail ParseError.IdnaError
+        }
+        let insert_pos: u64 = i % len_plus_one
+        // Insert scalar at `insert_pos`
+        let old_len: u64 = out.len()
+        out.push(code_point.to_u32())
+        let s: u64 = old_len
+        while s > insert_pos {
+            out[s] = out[s - 1u64]
+            s -= 1u64
+        }
+        out[insert_pos] = code_point.to_u32()
+        i = insert_pos + 1u64
+    }
+    out
+}
+
+/// Decodes an RFC 3492 Punycode string (without the `"xn--"` ACE prefix) to a Unicode `str`.
+pub fn punycode_decode(input: str) -> str fails { ParseError } {
+    let bytes: [u8] = input
+    let scalars: Vec<u32> = punycode_decode_scalars(bytes)?
+    let out: std.text.Builder = std.text.Builder.with_capacity(scalars.len() * 2u64)
+    for i in 0u64..scalars.len() {
+        let _ = out.push_scalar(scalars[i])
+    }
+    out.finish()
+}
+
+/// Returns `true` if `b` is a WHATWG forbidden host code point (`\0`, `\t`, `\n`, `\r`,
+/// `' '`, `#`, `/`, `:`, `<`, `>`, `?`, `@`, `[`, `\`, `]`, `^`, `|`).
+@inline
+pub fn is_forbidden_host_byte(b: u8) -> bool {
+    match b {
+        0x00u8 | 0x09u8 | 0x0Au8 | 0x0Du8 | ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|' => true
+        _ => false
+    }
+}
+
+/// Returns `true` if `b` is a WHATWG forbidden domain code point
+/// (forbidden host code point, C0 control `0x00..=0x1F`, `'%'`, or `DEL` `0x7F`).
+@inline
+pub fn is_forbidden_domain_byte(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x7Fu8 || b == '%' || is_forbidden_host_byte(b)
+}
+
+@inline
+priv fn is_uts46_ignored(cp: u32) -> bool {
+    cp == 0x00ADu32
+        || cp == 0x034Fu32
+        || cp == 0x1806u32
+        || (cp >= 0x180Bu32 && cp <= 0x180Fu32)
+        || cp == 0x200Bu32
+        || cp == 0x2060u32
+        || cp == 0x2064u32
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || cp == 0xFEFFu32
+        || (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+}
+
+@inline
+priv fn is_uts46_disallowed(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return is_forbidden_domain_byte(cp.to_u8())
+    }
+    if cp <= 0x9Fu32 {
+        return true
+    }
+    if cp == 0xFFFDu32 || cp == 0x2028u32 || cp == 0x2029u32 {
+        return true
+    }
+    if cp >= 0xFDD0u32 && cp <= 0xFDEFu32 {
+        return true
+    }
+    if cp >= 0xFFF9u32 && cp <= 0xFFFCu32 {
+        return true
+    }
+    if (cp & 0xFFFFu32) >= 0xFFFEu32 {
+        return true
+    }
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        return true
+    }
+    false
+}
+
+/// Maps Mathematical Alphanumeric Symbols (`U+1D400..=U+1D7FF`) to lowercase ASCII letters/digits
+/// per Unicode NFKC / UTS #46 compatibility mapping. Returns `0` if not in a mapped Latin/digit block.
+priv fn map_math_alphanum(cp: u32) -> u32 {
+    if cp < 0x1D400u32 || cp > 0x1D7FFu32 {
+        return 0u32
+    }
+    // 13 Latin alphabet styles x 52 chars (A-Z, a-z): 0x1D400..=0x1D6A3
+    if cp <= 0x1D6A3u32 {
+        let offset: u32 = (cp - 0x1D400u32) % 52u32
+        let letter: u32 = if offset < 26u32 { offset } else { offset - 26u32 }
+        return 97u32 + letter
+    }
+    // Mathematical digits (5 styles x 10 digits): 0x1D7CE..=0x1D7FF
+    if cp >= 0x1D7CEu32 && cp <= 0x1D7FFu32 {
+        let digit: u32 = (cp - 0x1D7CEu32) % 10u32
+        return 48u32 + digit
+    }
+    0u32
+}
+
+/// Attempts basic NFC composition for common Latin base + combining mark sequences.
+priv fn try_compose_latin_nfc(base: u32, comb: u32) -> Option<u32> {
+    match comb {
+        0x0300u32 => match base { // grave
+            0x61u32 => .Some(0x00E0u32) // à
+            0x65u32 => .Some(0x00E8u32) // è
+            0x69u32 => .Some(0x00ECu32) // ì
+            0x6Fu32 => .Some(0x00F2u32) // ò
+            0x75u32 => .Some(0x00F9u32) // ù
+            _ => .None
+        }
+        0x0301u32 => match base { // acute
+            0x61u32 => .Some(0x00E1u32) // á
+            0x65u32 => .Some(0x00E9u32) // é
+            0x69u32 => .Some(0x00EDu32) // í
+            0x6Fu32 => .Some(0x00F3u32) // ó
+            0x75u32 => .Some(0x00FAu32) // ú
+            0x79u32 => .Some(0x00FDu32) // ý
+            0x63u32 => .Some(0x0107u32) // ć
+            0x6Eu32 => .Some(0x0144u32) // ń
+            0x73u32 => .Some(0x015Bu32) // ś
+            0x7Au32 => .Some(0x017Au32) // ź
+            _ => .None
+        }
+        0x0302u32 => match base { // circumflex
+            0x61u32 => .Some(0x00E2u32) // â
+            0x65u32 => .Some(0x00EAu32) // ê
+            0x69u32 => .Some(0x00EEu32) // î
+            0x6Fu32 => .Some(0x00F4u32) // ô
+            0x75u32 => .Some(0x00FBu32) // û
+            _ => .None
+        }
+        0x0303u32 => match base { // tilde
+            0x61u32 => .Some(0x00E3u32) // ã
+            0x6Eu32 => .Some(0x00F1u32) // ñ
+            0x6Fu32 => .Some(0x00F5u32) // õ
+            _ => .None
+        }
+        0x0308u32 => match base { // diaeresis
+            0x61u32 => .Some(0x00E4u32) // ä
+            0x65u32 => .Some(0x00EBu32) // ë
+            0x69u32 => .Some(0x00EFu32) // ï
+            0x6Fu32 => .Some(0x00F6u32) // ö
+            0x75u32 => .Some(0x00FCu32) // ü
+            0x79u32 => .Some(0x00FFu32) // ÿ
+            _ => .None
+        }
+        0x030Au32 => match base { // ring above
+            0x61u32 => .Some(0x00E5u32) // å
+            _ => .None
+        }
+        0x0327u32 => match base { // cedilla
+            0x63u32 => .Some(0x00E7u32) // ç
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Pushes a mapped scalar into `out`, applying basic Latin NFC composition if applicable.
+priv fn push_mapped_scalar(mut out: Vec<u32>, cp: u32) {
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 && !out.is_empty() {
+        let last_idx: u64 = out.len() - 1u64
+        if try_compose_latin_nfc(out[last_idx], cp) is .Some(composed) {
+            out[last_idx] = composed
+            return
+        }
+    }
+    out.push(cp)
+}
+
+/// Maps a raw domain string into UTS #46 normalized Unicode scalar values (NonTransitional).
+priv fn uts46_map_scalars(domain: str) -> Vec<u32> fails { ParseError } {
+    let out: Vec<u32> = Vec.with_capacity<u32>(domain.len())
+    let n: u64 = domain.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(domain, pos)
+        pos += dec.len
+        let cp: u32 = dec.c
+
+        // Label separators (UTS #46 §4.1)
+        if cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 {
+            out.push('.')
+            continue
+        }
+        // Ignored code points
+        if is_uts46_ignored(cp) {
+            continue
+        }
+        // Fullwidth ASCII (U+FF01..=U+FF5E)
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            let mapped: u32 = cp - 0xFEE0u32
+            let lowered: u32 = if mapped >= 'A' && mapped <= 'Z' {
+                mapped + 32u32
+            } else {
+                mapped
+            }
+            if is_uts46_disallowed(lowered) {
+                fail ParseError.IdnaError
+            }
+            out.push(lowered)
+            continue
+        }
+        // Compatibility spaces -> ASCII space -> disallowed
+        if cp == 0x00A0u32 || cp == 0x3000u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 {
+            fail ParseError.IdnaError
+        }
+        // Mathematical Alphanumeric Symbols
+        if cp >= 0x1D400u32 && cp <= 0x1D7FFu32 {
+            let m: u32 = map_math_alphanum(cp)
+            if m != 0u32 {
+                out.push(m)
+                continue
+            }
+        }
+        // Multi-scalar / special NonTransitional case folds
+        if cp == 0x1E9Eu32 {
+            // Capital sharp S -> sharp s (NonTransitional)
+            out.push(0x00DFu32)
+            continue
+        }
+        if cp == 0x0130u32 {
+            // Latin Capital Letter I with Dot Above -> i + U+0307
+            out.push('i')
+            out.push(0x0307u32)
+            continue
+        }
+        if cp == 0xFB00u32 {
+            out.push('f')
+            out.push('f')
+            continue
+        }
+        if cp == 0xFB01u32 {
+            out.push('f')
+            out.push('i')
+            continue
+        }
+        if cp == 0xFB02u32 {
+            out.push('f')
+            out.push('l')
+            continue
+        }
+        if cp == 0xFB03u32 {
+            out.push('f')
+            out.push('f')
+            out.push('i')
+            continue
+        }
+        if cp == 0xFB04u32 {
+            out.push('f')
+            out.push('f')
+            out.push('l')
+            continue
+        }
+        if cp == 0xFB05u32 || cp == 0xFB06u32 {
+            out.push('s')
+            out.push('t')
+            continue
+        }
+        if cp < 0x80u32 {
+            let b: u8 = cp.to_u8()
+            let lowered_b: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if is_forbidden_domain_byte(lowered_b) {
+                fail ParseError.IdnaError
+            }
+            out.push(lowered_b.to_u32())
+            continue
+        }
+        if is_uts46_disallowed(cp) {
+            fail ParseError.IdnaError
+        }
+        // Standard Unicode simple case folding (preserves `ß` and `ς` per NonTransitional UTS #46)
+        let folded: u32 = std.text.fold_char(dec.c)
+        if is_uts46_disallowed(folded) {
+            fail ParseError.IdnaError
+        }
+        push_mapped_scalar(mut out, folded)
+    }
+    out
+}
+
+@inline
+priv fn is_uts46_mapped_non_valid(cp: u32) -> bool {
+    cp == 0x00A0u32
+        || cp == 0x0130u32
+        || cp == 0x1E9Eu32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || (cp >= 0x2460u32 && cp <= 0x24FFu32)
+        || cp == 0x3000u32
+        || cp == 0x3002u32
+        || (cp >= 0x3200u32 && cp <= 0x33FFu32)
+        || (cp >= 0xFB00u32 && cp <= 0xFB4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32)
+        || (cp >= 0x1D400u32 && cp <= 0x1D7FFu32)
+}
+
+priv fn label_starts_with_xn(scalars: [u32], start: u64, end: u64) -> bool {
+    end - start >= 4u64
+        && scalars[start] == 'x'
+        && scalars[start + 1u64] == 'n'
+        && scalars[start + 2u64] == '-'
+        && scalars[start + 3u64] == '-'
+}
+
+/// Validates and decodes an `"xn--"` label (already lowercased & mapped).
+priv fn validate_and_decode_xn_label(scalars: [u32], start: u64, end: u64) -> Vec<u32> fails { ParseError } {
+    let label_len: u64 = end - start
+    if label_len <= 4u64 || label_len > PUNY_DECODE_MAX_LEN {
+        fail ParseError.IdnaError
+    }
+    // Collect ASCII payload after `xn--`
+    let payload: Vec<u8> = Vec.with_capacity<u8>(label_len - 4u64)
+    for i in (start + 4u64)..end {
+        let cp: u32 = scalars[i]
+        if cp >= 0x80u32 {
+            fail ParseError.IdnaError
+        }
+        payload.push(cp.to_u8())
+    }
+    let decoded: Vec<u32> = punycode_decode_scalars(payload.view_of())?
+    if decoded.is_empty() {
+        fail ParseError.IdnaError
+    }
+    // Leading combining mark is forbidden in UTS #46 validity criteria
+    if decoded[0u64] >= 0x0300u32 && decoded[0u64] <= 0x036Fu32 {
+        fail ParseError.IdnaError
+    }
+    // Check `xn--` decoded scalar validity per UTS #46 §4.1 (must be `valid`, not mapped/ignored/disallowed)
+    let has_non_ascii: bool = false
+    for i in 0u64..decoded.len() {
+        let c: u32 = decoded[i]
+        if c >= 0x80u32 {
+            has_non_ascii = true
+            if is_uts46_ignored(c) || is_uts46_mapped_non_valid(c) {
+                fail ParseError.IdnaError
+            }
+            if std.text.Char.check(c) is .Some(ch) {
+                let folded: u32 = std.text.fold_char(ch)
+                if folded != c {
+                    fail ParseError.IdnaError
+                }
+            }
+        } else {
+            let b: u8 = c.to_u8()
+            if b == '.' || (b >= 'A' && b <= 'Z') || is_forbidden_domain_byte(b) {
+                fail ParseError.IdnaError
+            }
+        }
+        if is_uts46_disallowed(c) {
+            fail ParseError.IdnaError
+        }
+    }
+    if !has_non_ascii {
+        fail ParseError.IdnaError
+    }
+    // Verify canonical round-trip re-encoding
+    let reencoded: std.text.Builder = std.text.Builder.with_capacity(label_len)
+    punycode_encode_scalars(decoded.view_of(), mut reencoded)?
+    let re_bytes: [u8] = reencoded.view_of()
+    if re_bytes.len() != payload.len() {
+        fail ParseError.IdnaError
+    }
+    for i in 0u64..re_bytes.len() {
+        if re_bytes[i] != payload[i] {
+            fail ParseError.IdnaError
+        }
+    }
+    decoded
+}
+
+priv fn validate_strict_label_hyphens(bytes: [u8], start: u64, end: u64) fails { ParseError } {
+    let len: u64 = end - start
+    if len == 0u64 {
+        return
+    }
+    if bytes[start] == '-' || bytes[end - 1u64] == '-' {
+        fail ParseError.IdnaError
+    }
+    if len >= 4u64 && bytes[start + 2u64] == '-' && bytes[start + 3u64] == '-' {
+        // Only valid if `xn--`
+        if !(bytes[start] == 'x' && bytes[start + 1u64] == 'n') {
+            fail ParseError.IdnaError
+        }
+    }
+}
+
+/// Fast-path check for pure ASCII domains without `"xn--"` labels.
+priv fn try_ascii_fast_path(domain: str, strict: bool) -> Option<str> fails { ParseError } {
+    let bytes: [u8] = domain
+    let n: u64 = bytes.len()
+    let has_upper: bool = false
+    let label_start: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 {
+            return .None
+        }
+        if b == '.' {
+            let label_len: u64 = i - label_start
+            if strict && (label_len == 0u64 || label_len > 63u64) {
+                fail ParseError.IdnaError
+            }
+            label_start = i + 1u64
+        } else {
+            if is_forbidden_domain_byte(b) {
+                fail ParseError.IdnaError
+            }
+            if b >= 'A' && b <= 'Z' {
+                has_upper = true
+            }
+            // Check for `xn--` or `--` at positions 2..4 of label
+            let pos_in_label: u64 = i - label_start
+            if pos_in_label == 3u64 && b == '-' && bytes[label_start + 2u64] == '-' {
+                let b0: u8 = bytes[label_start]
+                let b1: u8 = bytes[label_start + 1u64]
+                if (b0 == 'x' || b0 == 'X') && (b1 == 'n' || b1 == 'N') {
+                    // Must go through full `xn--` validation
+                    return .None
+                }
+                if strict {
+                    fail ParseError.IdnaError
+                }
+            }
+            if strict && pos_in_label == 0u64 && b == '-' {
+                fail ParseError.IdnaError
+            }
+            if strict && b == '-' && (i + 1u64 == n || bytes[i + 1u64] == '.') {
+                fail ParseError.IdnaError
+            }
+        }
+    }
+    if strict {
+        let last_len: u64 = n - label_start
+        if last_len > 63u64 {
+            fail ParseError.IdnaError
+        }
+        let max_total: u64 = if n > 0u64 && bytes[n - 1u64] == '.' { 254u64 } else { 253u64 }
+        if n == 0u64 || n > max_total {
+            fail ParseError.IdnaError
+        }
+    }
+    if !has_upper {
+        return .Some(domain.clone())
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb < 128u8 {
+            out.push_byte(lb)
+        }
+    }
+    .Some(out.finish())
+}
+
+/// Converts a Unicode or ASCII domain name to its canonical ASCII (Punycode) form
+/// per the WHATWG URL Standard (`beStrict = false`).
+pub fn domain_to_ascii(domain: str) -> str fails { ParseError } {
+    domain_to_ascii_impl(domain, false)?
+}
+
+/// Converts a Unicode or ASCII domain name to canonical ASCII with strict DNS length and
+/// hyphen rules (`beStrict = true`).
+pub fn domain_to_ascii_strict(domain: str) -> str fails { ParseError } {
+    domain_to_ascii_impl(domain, true)?
+}
+
+priv fn domain_to_ascii_impl(domain: str, strict: bool) -> str fails { ParseError } {
+    if try_ascii_fast_path(domain, strict)? is .Some(fast) {
+        return fast
+    }
+    let mapped: Vec<u32> = uts46_map_scalars(domain)?
+    let mlen: u64 = mapped.len()
+    let out: std.text.Builder = std.text.Builder.with_capacity(mlen + 16u64)
+
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= mlen {
+        let is_sep: bool = i == mlen || mapped[i] == '.'
+        if is_sep {
+            let label_out_start: u64 = out.len()
+            let label_len: u64 = i - start
+            if label_len > 0u64 {
+                if label_starts_with_xn(mapped.view_of(), start, i) {
+                    let _ = validate_and_decode_xn_label(mapped.view_of(), start, i)?
+                    for k in start..i {
+                        let b: u8 = mapped[k].to_u8()
+                        if b < 128u8 {
+                            out.push_byte(b)
+                        }
+                    }
+                } else {
+                    let has_non_ascii: bool = for k in start..i {
+                        if mapped[k] >= 0x80u32 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_non_ascii {
+                        if label_len > PUNY_ENCODE_MAX_LEN {
+                            fail ParseError.IdnaError
+                        }
+                        if mapped[start] >= 0x0300u32 && mapped[start] <= 0x036Fu32 {
+                            fail ParseError.IdnaError
+                        }
+                        out.push_str("xn--")
+                        let slice: Vec<u32> = Vec.with_capacity<u32>(label_len)
+                        for k in start..i {
+                            slice.push(mapped[k])
+                        }
+                        punycode_encode_scalars(slice.view_of(), mut out)?
+                    } else {
+                        for k in start..i {
+                            let b: u8 = mapped[k].to_u8()
+                            if b < 128u8 {
+                                out.push_byte(b)
+                            }
+                        }
+                    }
+                }
+            }
+            let encoded_len: u64 = out.len() - label_out_start
+            if strict {
+                if encoded_len > 63u64 {
+                    fail ParseError.IdnaError
+                }
+                if encoded_len == 0u64 && i < mlen {
+                    fail ParseError.IdnaError
+                }
+                validate_strict_label_hyphens(out.view_of(), label_out_start, out.len())?
+            }
+            if i < mlen {
+                out.push_byte('.')
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    let result: str = out.finish()
+    if strict {
+        let rlen: u64 = result.len()
+        let max_total: u64 = if rlen > 0u64 && result.byte(rlen - 1u64) == '.' { 254u64 } else { 253u64 }
+        if rlen == 0u64 || rlen > max_total {
+            fail ParseError.IdnaError
+        }
+    }
+    result
+}
+
+/// Converts a domain name (ASCII Punycode or Unicode) to its Unicode representation
+/// per WHATWG `domainToUnicode` (best-effort; invalid `xn--` labels remain as-is).
+pub fn domain_to_unicode(domain: str) -> str {
+    let mapped_res: Result<Vec<u32>, ParseError> = try uts46_map_scalars(domain)
+    let .Ok(mapped) = move mapped_res else {
+        return domain.clone()
+    }
+    let mlen: u64 = mapped.len()
+    let out: std.text.Builder = std.text.Builder.with_capacity(mlen)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= mlen {
+        let is_sep: bool = i == mlen || mapped[i] == '.'
+        if is_sep {
+            if i > start && label_starts_with_xn(mapped.view_of(), start, i) {
+                let decoded_res: Result<Vec<u32>, ParseError> = try validate_and_decode_xn_label(mapped.view_of(), start, i)
+                if move decoded_res is .Ok(dec) {
+                    for k in 0u64..dec.len() {
+                        let _ = out.push_scalar(dec[k])
+                    }
+                } else {
+                    for k in start..i {
+                        let _ = out.push_scalar(mapped[k])
+                    }
+                }
+            } else {
+                for k in start..i {
+                    let _ = out.push_scalar(mapped[k])
+                }
+            }
+            if i < mlen {
+                out.push_byte('.')
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.finish()
+}

@@ -1,0 +1,123 @@
+/// Unit tests for `QueryPairs` (`URLSearchParams`) and WHATWG `Origin`.
+namespace whatwg_url
+
+test "query_pairs_parse_and_accessors" {
+    let q: QueryPairs = QueryPairs.parse("?a=1&b=hello+world&a=2&&empty=&bare")
+    assert q.len() == 5u64
+    assert q.size() == 5u64
+    assert !q.is_empty()
+    assert q.get("a") == .Some("1")
+    assert q.get_view("b") == .Some("hello world")
+    assert q.get("missing") == .None
+    assert q.get_all("a") == ["1", "2"]
+    assert q.get_all("empty") == [""]
+    assert q.get_all("bare") == [""]
+    assert q.has("b")
+    assert q.has_value("a", "2")
+    assert !q.has_value("a", "3")
+    assert !q.has("missing")
+    assert q.keys() == ["a", "b", "a", "empty", "bare"]
+    assert q.values() == ["1", "hello world", "2", "", ""]
+
+    // `parse_raw` does NOT strip leading `?`
+    let raw: QueryPairs = QueryPairs.parse_raw("?k=v")
+    assert raw.get("?k") == .Some("v")
+}
+
+test "query_pairs_mutations_and_serialization" {
+    let q: QueryPairs = QueryPairs.new()
+    assert q.is_empty()
+    q.append("foo", "bar & baz")
+    q.append("saison", "\u{00c9}t\u{00e9}+hiver")
+    assert q.to_string() == "foo=bar+%26+baz&saison=%C3%89t%C3%A9%2Bhiver"
+
+    // `set` replaces first occurrence in place and removes subsequent duplicates
+    q.append("foo", "second")
+    q.append("tail", "1")
+    q.set("foo", "only")
+    assert q.get_all("foo") == ["only"]
+    assert q.keys() == ["foo", "saison", "tail"]
+
+    // `set` appends when key is absent
+    q.set("added", "yes")
+    assert q.get("added") == .Some("yes")
+
+    // `delete_value` removes only matching (key, value) pairs
+    q.append("tag", "rust")
+    q.append("tag", "blood")
+    q.append("tag", "rust")
+    q.delete_value("tag", "rust")
+    assert q.get_all("tag") == ["blood"]
+
+    // `delete` removes all entries for a key
+    q.delete("tag")
+    assert !q.has("tag")
+
+    // `for_each` visits in order without cloning
+    let visited: u64 = 0u64
+    q.for_each { _k, _v =>
+        visited += 1u64
+    }
+    assert visited == q.len()
+
+    q.clear()
+    assert q.is_empty()
+    assert q.to_string() == ""
+}
+
+test "query_pairs_sort_utf16_and_stability" {
+    // Stability: equal keys retain insertion order
+    let q: QueryPairs = QueryPairs.parse("b=1&a=first&b=2&a=second&c=0")
+    q.sort()
+    assert q.to_string() == "a=first&a=second&b=1&b=2&c=0"
+
+    // WHATWG UTF-16 code unit order:
+    // U+1F4A9 (💩) encodes in UTF-16 as 0xD83D 0xDCA9, which sorts BEFORE U+FFFD (0xFFFD)!
+    let u: QueryPairs = QueryPairs.new()
+    u.append("\u{fffd}", "bmp_high")
+    u.append("\u{1f4a9}", "surrogate_pair")
+    u.append("z", "ascii")
+    u.sort()
+    assert u.keys() == ["z", "\u{1f4a9}", "\u{fffd}"]
+}
+
+test "origin_tuple_opaque_blob_and_serialization" {
+    let u1: Url = Url.parse("https://example.com:443/path")?
+    let u2: Url = Url.parse("https://example.com/other?x=1")?
+    let u3: Url = Url.parse("https://example.com:8443/")?
+    assert u1.origin().is_tuple()
+    assert !u1.origin().is_opaque()
+    assert Origin.same_origin(u1.origin(), u2.origin())
+    assert !Origin.same_origin(u1.origin(), u3.origin())
+    assert u1.origin().ascii_serialization() == "https://example.com"
+    assert u3.origin().ascii_serialization() == "https://example.com:8443"
+
+    // IDN origin unicode serialization
+    let idn: Url = Url.parse("https://caf\u{00e9}.example/a")?
+    assert idn.origin().ascii_serialization() == "https://xn--caf-dma.example"
+    assert idn.origin().unicode_serialization() == "https://caf\u{00e9}.example"
+
+    // IPv6 origin
+    let v6: Url = Url.parse("http://[::1]:8080/x")?
+    assert v6.origin().ascii_serialization() == "http://[::1]:8080"
+
+    // `blob:` origin unwraps http/https inner URLs, opaque otherwise
+    let b1: Url = Url.parse("blob:https://example.com/550e8400-e29b-41d4-a716-446655440000")?
+    assert Origin.same_origin(b1.origin(), u1.origin())
+    assert b1.origin().ascii_serialization() == "https://example.com"
+
+    let b2: Url = Url.parse("blob:ftp://example.com/abc")?
+    assert b2.origin().is_opaque()
+    assert b2.origin().ascii_serialization() == "null"
+
+    // `file:` and non-special schemes are opaque and NEVER same-origin with each other
+    let f1: Url = Url.parse("file:///tmp/a")?
+    let f2: Url = Url.parse("file:///tmp/a")?
+    assert f1.origin().is_opaque()
+    assert !Origin.same_origin(f1.origin(), f2.origin())
+    assert f1.origin().ascii_serialization() == "null"
+    assert f1.origin().unicode_serialization() == "null"
+
+    let m: Url = Url.parse("mailto:user@example.com")?
+    assert m.origin().is_opaque()
+}

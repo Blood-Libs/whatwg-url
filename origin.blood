@@ -1,0 +1,150 @@
+/// WHATWG URL Origin model: tuple origins `(scheme, host, port)` vs opaque origins,
+/// with ASCII and Unicode serializations per the HTML / WHATWG URL Standard.
+namespace whatwg_url
+
+/// Classification of a URL scheme per the WHATWG URL Standard.
+@derive(Copy, Eq, Hash, Show)
+pub enum SchemeType {
+    /// The `file` special scheme.
+    File
+    /// Special schemes other than `file`: `http`, `https`, `ws`, `wss`, `ftp`.
+    SpecialNotFile
+    /// All other schemes (`mailto`, `data`, `urn`, `blob`, custom schemes, etc.).
+    NotSpecial
+}
+
+/// Classifies a lowercased ASCII scheme string into its WHATWG `SchemeType`.
+pub fn SchemeType.from_scheme(scheme: str) -> SchemeType {
+    match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" => .SpecialNotFile
+        "file" => .File
+        _ => .NotSpecial
+    }
+}
+
+/// Returns `true` for special schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
+@inline
+pub fn SchemeType.is_special(st: SchemeType) -> bool {
+    match st {
+        .NotSpecial => false
+        .File | .SpecialNotFile => true
+    }
+}
+
+/// Returns `true` if the scheme is `file`.
+@inline
+pub fn SchemeType.is_file(st: SchemeType) -> bool {
+    st is .File
+}
+
+/// Returns the known WHATWG default port for a special scheme (`http`/`ws` = 80,
+/// `https`/`wss` = 443, `ftp` = 21), or `.None` for `file` and non-special schemes.
+pub fn default_port(scheme: str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => .Some(80u16)
+        "https" | "wss" => .Some(443u16)
+        "ftp" => .Some(21u16)
+        _ => .None
+    }
+}
+
+/// The origin of a URL per `https://url.spec.whatwg.org/#origin`.
+///
+/// - For `ftp`, `http`, `https`, `ws`, and `wss` URLs, the origin is a `Tuple` of
+///   `(scheme, host, port)` (using the default port when elided).
+/// - For `blob:` URLs whose path parses as an `http`, `https`, or `file` URL, the
+///   origin is the origin of that inner URL (`file` yields `Opaque`).
+/// - For `file:` and all other schemes, the origin is `Opaque` (`"null"`).
+///
+/// Note on equality: derived `std.Eq` provides reflexive structural equality (so `Origin`
+/// can be stored in maps/sets and asserted cleanly in tests). Use `Origin.same_origin(a, b)`
+/// for WHATWG security-boundary comparison where two `Opaque` origins are never same-origin.
+@derive(Eq, Hash, Show)
+pub enum Origin {
+    /// An opaque origin (serializes as `"null"`, never same-origin with any other origin).
+    Opaque
+    /// A `(scheme, host, port)` tuple origin.
+    Tuple { scheme: str, host: Host, port: u16 }
+}
+
+/// Creates an opaque origin.
+@inline
+pub fn Origin.new_opaque() -> Origin {
+    Origin.Opaque
+}
+
+/// Creates a tuple origin `(scheme, host, port)`.
+@inline
+pub fn Origin.tuple(scheme: str, move host: Host, port: u16) -> Origin {
+    Origin.Tuple { scheme: scheme.clone(), host: move host, port }
+}
+
+/// Returns `true` if this is a `(scheme, host, port)` tuple origin.
+@inline
+pub fn Origin.is_tuple(o: Origin) -> bool {
+    o is .Tuple { .. }
+}
+
+/// Returns `true` if this is an opaque origin.
+@inline
+pub fn Origin.is_opaque(o: Origin) -> bool {
+    o is .Opaque
+}
+
+/// WHATWG same-origin predicate (`https://html.spec.whatwg.org/multipage/browsers.html#same-origin`):
+/// returns `true` only when both origins are `Tuple` origins with identical `(scheme, host, port)`.
+/// Two `Opaque` origins are never considered same-origin.
+pub fn Origin.same_origin(a: Origin, b: Origin) -> bool {
+    match (a, b) {
+        (.Tuple { scheme: sa, host: ha, port: pa }, .Tuple { scheme: sb, host: hb, port: pb }) => {
+            sa == sb && pa == pb && ha == hb
+        }
+        _ => false
+    }
+}
+
+/// HTML / WHATWG ASCII serialization of an origin: `"null"` for opaque origins,
+/// `"scheme://host"` when `port` matches the scheme's default port, or `"scheme://host:port"`.
+pub fn Origin.ascii_serialization(o: Origin) -> str {
+    match o {
+        .Opaque => "null"
+        .Tuple { scheme, host, port } => {
+            let out: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + 32u64)
+            out.push_str(scheme)
+            out.push_str("://")
+            host.write_into(mut out)
+            if default_port(scheme) != .Some(port) {
+                out.push_byte(':')
+                out.push_u64(port.to_u64())
+            }
+            out.finish()
+        }
+    }
+}
+
+/// HTML / WHATWG Unicode serialization of an origin (converts Punycode domain labels
+/// back to Unicode via `domain_to_unicode`).
+pub fn Origin.unicode_serialization(o: Origin) -> str {
+    match o {
+        .Opaque => "null"
+        .Tuple { scheme, host, port } => {
+            let out: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + 32u64)
+            out.push_str(scheme)
+            out.push_str("://")
+            match host {
+                .Domain(d) => out.push_str(domain_to_unicode(d))
+                .Ipv4(ip) => ip.write_into(mut out)
+                .Ipv6(ip) => {
+                    out.push_byte('[')
+                    ip.write_into(mut out)
+                    out.push_byte(']')
+                }
+            }
+            if default_port(scheme) != .Some(port) {
+                out.push_byte(':')
+                out.push_u64(port.to_u64())
+            }
+            out.finish()
+        }
+    }
+}

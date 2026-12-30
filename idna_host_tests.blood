@@ -1,0 +1,191 @@
+/// Unit tests for RFC 3492 Punycode, UTS #46 IDNA, IPv4, IPv6, and Host parsing.
+namespace whatwg_url
+
+priv fn assert_punycode_pair(decoded: str, encoded: str) fails { ParseError } {
+    assert punycode_encode(decoded)? == encoded
+    assert punycode_decode(encoded)? == decoded
+}
+
+test "rfc3492_punycode_vectors" {
+    // All 20 test vectors from `idna/tests/punycode_tests.json` (RFC 3492 / punycode.js)
+    assert_punycode_pair("", "")?
+    assert_punycode_pair("Bach", "Bach-")?
+    assert_punycode_pair("\u{00fc}", "tda")?
+    assert_punycode_pair("\u{00fc}\u{00eb}\u{00e4}\u{00f6}\u{2665}", "4can8av2009b")?
+    assert_punycode_pair("b\u{00fc}cher", "bcher-kva")?
+    assert_punycode_pair(
+        "Willst du die Bl\u{00fc}the des fr\u{00fc}hen, die Fr\u{00fc}chte des sp\u{00e4}teren Jahres",
+        "Willst du die Blthe des frhen, die Frchte des spteren Jahres-x9e96lkal"
+    )?
+    assert_punycode_pair(
+        "\u{0644}\u{064a}\u{0647}\u{0645}\u{0627}\u{0628}\u{062a}\u{0643}\u{0644}\u{0645}\u{0648}\u{0634}\u{0639}\u{0631}\u{0628}\u{064a}\u{061f}",
+        "egbpdaj6bu4bxfgehfvwxn"
+    )?
+    assert_punycode_pair(
+        "\u{4ed6}\u{4eec}\u{4e3a}\u{4ec0}\u{4e48}\u{4e0d}\u{8bf4}\u{4e2d}\u{6587}",
+        "ihqwcrb4cv8a8dqg056pqjye"
+    )?
+    assert_punycode_pair(
+        "\u{4ed6}\u{5011}\u{7232}\u{4ec0}\u{9ebd}\u{4e0d}\u{8aaa}\u{4e2d}\u{6587}",
+        "ihqwctvzc91f659drss3x8bo0yb"
+    )?
+    assert_punycode_pair(
+        "Pro\u{010d}prost\u{011b}nemluv\u{00ed}\u{010d}esky",
+        "Proprostnemluvesky-uyb24dma41a"
+    )?
+    assert_punycode_pair(
+        "\u{05dc}\u{05de}\u{05d4}\u{05d4}\u{05dd}\u{05e4}\u{05e9}\u{05d5}\u{05d8}\u{05dc}\u{05d0}\u{05de}\u{05d3}\u{05d1}\u{05e8}\u{05d9}\u{05dd}\u{05e2}\u{05d1}\u{05e8}\u{05d9}\u{05ea}",
+        "4dbcagdahymbxekheh6e0a7fei0b"
+    )?
+    assert_punycode_pair(
+        "\u{092f}\u{0939}\u{0932}\u{094b}\u{0917}\u{0939}\u{093f}\u{0928}\u{094d}\u{0926}\u{0940}\u{0915}\u{094d}\u{092f}\u{094b}\u{0902}\u{0928}\u{0939}\u{0940}\u{0902}\u{092c}\u{094b}\u{0932}\u{0938}\u{0915}\u{0924}\u{0947}\u{0939}\u{0948}\u{0902}",
+        "i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd"
+    )?
+    assert_punycode_pair(
+        "\u{306a}\u{305c}\u{307f}\u{3093}\u{306a}\u{65e5}\u{672c}\u{8a9e}\u{3092}\u{8a71}\u{3057}\u{3066}\u{304f}\u{308c}\u{306a}\u{3044}\u{306e}\u{304b}",
+        "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa"
+    )?
+    assert_punycode_pair(
+        "\u{c138}\u{acc4}\u{c758}\u{baa8}\u{b4e0}\u{c0ac}\u{b78c}\u{b4e4}\u{c774}\u{d55c}\u{ad6d}\u{c5b4}\u{b97c}\u{c774}\u{d574}\u{d55c}\u{b2e4}\u{ba74}\u{c5bc}\u{b9c8}\u{b098}\u{c88b}\u{c744}\u{ae4c}",
+        "989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c"
+    )?
+    assert_punycode_pair(
+        "\u{043f}\u{043e}\u{0447}\u{0435}\u{043c}\u{0443}\u{0436}\u{0435}\u{043e}\u{043d}\u{0438}\u{043d}\u{0435}\u{0433}\u{043e}\u{0432}\u{043e}\u{0440}\u{044f}\u{0442}\u{043f}\u{043e}\u{0440}\u{0443}\u{0441}\u{0441}\u{043a}\u{0438}",
+        "b1abfaaepdrnnbgefbadotcwatmq2g4l"
+    )?
+    assert_punycode_pair(
+        "Porqu\u{00e9}nopuedensimplementehablarenEspa\u{00f1}ol",
+        "PorqunopuedensimplementehablarenEspaol-fmd56a"
+    )?
+    assert_punycode_pair(
+        "T\u{1ea1}isaoh\u{1ecd}kh\u{00f4}ngth\u{1ec3}ch\u{1ec9}n\u{00f3}iti\u{1ebf}ngVi\u{1ec7}t",
+        "TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g"
+    )?
+    assert_punycode_pair("3\u{5e74}B\u{7d44}\u{91d1}\u{516b}\u{5148}\u{751f}", "3B-ww4c5e180e575a65lsy2b")?
+    assert_punycode_pair("\u{5b89}\u{5ba4}\u{5948}\u{7f8e}\u{6075}-with-SUPER-MONKEYS", "-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n")?
+    assert_punycode_pair("Hello-Another-Way-\u{305d}\u{308c}\u{305e}\u{308c}\u{306e}\u{5834}\u{6240}", "Hello-Another-Way--fc4qua05auwb3674vfr0b")?
+    assert_punycode_pair("\u{3072}\u{3068}\u{3064}\u{5c4b}\u{6839}\u{306e}\u{4e0b}2", "2-u9tlzr9756bt3uc0v")?
+    assert_punycode_pair("Maji\u{3067}Koi\u{3059}\u{308b}5\u{79d2}\u{524d}", "MajiKoi5-783gue6qz075azm5e")?
+    assert_punycode_pair("\u{30d1}\u{30d5}\u{30a3}\u{30fc}de\u{30eb}\u{30f3}\u{30d0}", "de-jg4avhby1noc0d")?
+    assert_punycode_pair("\u{305d}\u{306e}\u{30b9}\u{30d4}\u{30fc}\u{30c9}\u{3067}", "d9juau41awczczp")?
+    assert_punycode_pair("-> $$1.00 <-", "-> $$1.00 <--")?
+}
+
+test "punycode_error_handling" {
+    // Leading hyphen with no basic prefix
+    let r1: Result<str, ParseError> = try punycode_decode("-")
+    assert r1 == .Err(.IdnaError)
+    // Truncated variable-length integer (`9` has digit value 35 >= T_MAX=26 so it never terminates)
+    let r2: Result<str, ParseError> = try punycode_decode("99")
+    assert r2 == .Err(.IdnaError)
+    // Invalid digit character
+    let r3: Result<str, ParseError> = try punycode_decode("abc!")
+    assert r3 == .Err(.IdnaError)
+    // Overflow delta
+    let r4: Result<str, ParseError> = try punycode_decode("999999999999999")
+    assert r4 == .Err(.IdnaError)
+}
+
+test "idna_uts46_domain_conversion" {
+    assert domain_to_ascii("caf\u{00e9}.example")? == "xn--caf-dma.example"
+    // NFD `cafe` + U+0301 composes to `café`
+    assert domain_to_ascii("cafe\u{0301}.example")? == "xn--caf-dma.example"
+    // NonTransitional preserves `ß`
+    assert domain_to_ascii("fa\u{00df}.ExAmPlE")? == "xn--fa-hia.example"
+    assert domain_to_ascii("\u{4f60}\u{597d}\u{4f60}\u{597d}")? == "xn--6qqa088eba"
+    // Label separators and fullwidth ASCII
+    assert domain_to_ascii("www.foo\u{3002}bar\u{ff0e}com")? == "www.foo.bar.com"
+    assert domain_to_ascii("\u{ff27}\u{ff4f}.com")? == "go.com"
+    // Ignored code points (soft hyphen, ZWSP, WJ, BOM)
+    assert domain_to_ascii("GOO\u{200b}\u{2060}\u{feff}goo.com")? == "googoo.com"
+    assert domain_to_ascii("a\u{00ad}b")? == "ab"
+    // Unicode roundtrip
+    assert domain_to_unicode("xn--caf-dma.example") == "caf\u{00e9}.example"
+    assert domain_to_unicode("xn--fa-hia.example") == "fa\u{00df}.example"
+
+    // Invalid `xn--` labels
+    let b1: Result<str, ParseError> = try domain_to_ascii("xn--")
+    assert b1 == .Err(.IdnaError)
+    let b2: Result<str, ParseError> = try domain_to_ascii("a.b.c.xn--pokxncvks")
+    assert b2 == .Err(.IdnaError)
+    let b3: Result<str, ParseError> = try domain_to_ascii("xn--ascii-")
+    assert b3 == .Err(.IdnaError)
+
+    // Strict DNS length & hyphen rules
+    assert domain_to_ascii_strict("example.com")? == "example.com"
+    let s1: Result<str, ParseError> = try domain_to_ascii_strict("-leading.com")
+    assert s1 == .Err(.IdnaError)
+    let s2: Result<str, ParseError> = try domain_to_ascii_strict("trailing-.com")
+    assert s2 == .Err(.IdnaError)
+    let s3: Result<str, ParseError> = try domain_to_ascii_strict("ab--cd.com")
+    assert s3 == .Err(.IdnaError)
+    let s4: Result<str, ParseError> = try domain_to_ascii_strict("a..b")
+    assert s4 == .Err(.IdnaError)
+}
+
+test "ipv4_parsing_whatwg" {
+    assert parse_ipv4("127.0.0.1")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("127.1")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("127.0.1")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("2130706433")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("0x7f.0.0.1")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("0X7F000001")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("0177.0.0.01")?.to_str() == "127.0.0.1"
+    assert parse_ipv4("0300.168.0xF0")?.to_str() == "192.168.0.240"
+    assert parse_ipv4("192.168.1.1.")?.to_str() == "192.168.1.1"
+    assert parse_ipv4("0x")?.to_str() == "0.0.0.0"
+
+    let e1: Result<Ipv4Addr, ParseError> = try parse_ipv4("1.2.3.4.5")
+    assert e1 == .Err(.InvalidIpv4Address)
+    let e2: Result<Ipv4Addr, ParseError> = try parse_ipv4("256.0.0.1")
+    assert e2 == .Err(.InvalidIpv4Address)
+    let e3: Result<Ipv4Addr, ParseError> = try parse_ipv4("1.2.3.4..")
+    assert e3 == .Err(.InvalidIpv4Address)
+    let e4: Result<Ipv4Addr, ParseError> = try parse_ipv4("08.0.0.1")
+    assert e4 == .Err(.InvalidIpv4Address)
+    let e5: Result<Ipv4Addr, ParseError> = try parse_ipv4("4294967296")
+    assert e5 == .Err(.InvalidIpv4Address)
+}
+
+test "ipv6_parsing_and_rfc5952_serialization" {
+    assert parse_ipv6("::")?.to_str() == "::"
+    assert parse_ipv6("::1")?.to_str() == "::1"
+    assert parse_ipv6("0:0:0:0:0:0:0:1")?.to_str() == "::1"
+    assert parse_ipv6("2001:0db8:0000:0000:0000:0000:0000:0001")?.to_str() == "2001:db8::1"
+    // Lone zero is NOT compressed per RFC 5952
+    assert parse_ipv6("2001:db8:0:1:1:1:1:1")?.to_str() == "2001:db8:0:1:1:1:1:1"
+    // Equal-length zero runs compress the FIRST (leftmost) run
+    assert parse_ipv6("2001:0:0:1:0:0:0:1")?.to_str() == "2001:0:0:1::1"
+    assert parse_ipv6("2001:db8:0:0:1:0:0:1")?.to_str() == "2001:db8::1:0:0:1"
+    // Embedded IPv4
+    assert parse_ipv6("::ffff:192.0.2.128")?.to_str() == "::ffff:c000:280"
+    assert parse_ipv6("0:0:0:0:0:ffff:127.0.0.1")?.to_str() == "::ffff:7f00:1"
+    // Trailing compression
+    assert parse_ipv6("fe80::")?.to_str() == "fe80::"
+
+    let b1: Result<Ipv6Addr, ParseError> = try parse_ipv6(":::1")
+    assert b1 == .Err(.InvalidIpv6Address)
+    let b2: Result<Ipv6Addr, ParseError> = try parse_ipv6("1::2::3")
+    assert b2 == .Err(.InvalidIpv6Address)
+    let b3: Result<Ipv6Addr, ParseError> = try parse_ipv6("::ffff:01.0.0.1")
+    assert b3 == .Err(.InvalidIpv6Address)
+    let b4: Result<Ipv6Addr, ParseError> = try parse_ipv6("1:2:3:4:5:6:7")
+    assert b4 == .Err(.InvalidIpv6Address)
+    let b5: Result<Ipv6Addr, ParseError> = try parse_ipv6("1:2:3:4:5:6:7:8:9")
+    assert b5 == .Err(.InvalidIpv6Address)
+}
+
+test "host_parse_and_opaque" {
+    assert Host.parse("EXAMPLE.COM")? == Host.Domain("example.com")
+    assert Host.parse("caf\u{00e9}.example")? == Host.Domain("xn--caf-dma.example")
+    assert Host.parse("127.1")? == Host.Ipv4(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8))
+    assert Host.parse("[::1]")? == Host.Ipv6(Ipv6Addr.new(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16))
+    assert Host.parse("[::1]")?.to_str() == "[::1]"
+
+    assert Host.parse_opaque("exa%20mple")? == Host.Domain("exa%20mple")
+    assert Host.parse_opaque("[::1]")? == Host.Ipv6(Ipv6Addr.new(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16))
+    let op_empty: Result<Host, ParseError> = try Host.parse_opaque("")
+    assert op_empty == .Err(.EmptyHost)
+    let op_bad: Result<Host, ParseError> = try Host.parse_opaque("bad host")
+    assert op_bad == .Err(.InvalidDomainCharacter)
+}
