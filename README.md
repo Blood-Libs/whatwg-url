@@ -1,5 +1,9 @@
 # whatwg_url
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/whatwg-url@v0.1.0 --name whatwg_url` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 A pure-Blood implementation of the **[WHATWG URL Living Standard](https://url.spec.whatwg.org/)**, percent-encoding sets, `application/x-www-form-urlencoded` (`QueryPairs` / `URLSearchParams`), and IDNA / Punycode (RFC 3492 + NonTransitional UTS #46), inspired by [`servo/rust-url`](https://github.com/servo/rust-url).
 
 - **100% pure Blood (`v0.0.26`):** `caps: []`, `0 unsafe`, zero I/O, zero external dependencies.
@@ -127,6 +131,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `servo/rust-url` (`url` 2.5.x + `idna` 1.1.0) using identical fixtures, identical FNV-1a 64-bit output checksums (`9416870798137239864`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse 1,500 absolute URLs (ASCII, auth, ports, dot segments, IDNA/Punycode domains, IPv4/IPv6, ws/ftp/mailto/data) and resolve 800 relative URL pairs with `query_pairs` decoding and component mutations (`set_path`, `set_fragment`).
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.841 ms/call | 1.375 ms/call | Rust 1.34× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2112 KiB | 2320 KiB | -9% |
+| **Native ELF binary** (stripped release) | 239.5 KiB | 525.8 KiB | -54% |
+| **Release build time** (cold) | 1.6s | 8.6s | 5.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.923 ms/call | 2.062 ms/call | Rust 1.90× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 113.1 KiB / **38.6 KiB** | 250.5 KiB / 90.4 KiB | -57% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 84.2 KiB / **33.1 KiB** | 192.2 KiB / 83.3 KiB | -60% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0` (0.94s) | — | 0 failed, 0 refused |
+
+> **Honest note:** On its initial `v0.1.0` release, pure-Blood `whatwg_url` (passing 1,143/1,143 WPT tests with `@budget(max_heap_allocs: 0)` getters) stays within **1.34×** of Servo's mature `rust-url` natively while producing a **54% smaller ELF**, **60% smaller `Oz` gzipped WASM** (`33.1 KiB` vs `83.3 KiB`), 9% lower RSS, and **5.4× faster cold build** (`1.6s` vs `8.6s`).
+<!-- blood-libs:benchmarks:end -->
 
 ## License and Credits
 
