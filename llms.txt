@@ -27,3 +27,6 @@
 - `percent.blood` (595 LOC, 15 pub fn, 12 pub types)
 - `query.blood` (412 LOC, 2 pub fn, 2 pub types)
 - `url.blood` (1167 LOC, 0 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
