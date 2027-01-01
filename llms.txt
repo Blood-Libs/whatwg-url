@@ -1,0 +1,29 @@
+# whatwg-url (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG URL Living Standard, QueryPairs, percent-encoding, and IDNA/Punycode (100% WPT)
+
+- Version: v0.2.0
+- Package name: whatwg_url
+- Install: `blood pkg add github:Blood-Libs/whatwg-url@v0.2.0 --name whatwg_url`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/whatwg-url
+- Docs: https://blood-libs.github.io/whatwg-url/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.843 ms vs Rust 1.409 ms (1.67x Rust/Blood)
+- WASM32: Blood 1.556 ms vs Rust 2.142 ms
+- Native ELF: Blood 276.9 KiB vs Rust 525.8 KiB (-47%)
+- Peak RSS: Blood 1888 KiB vs Rust 2396 KiB (-21%)
+
+## Modules (8 source files, 9472 LOC, 29 pub fn)
+- `error.blood` (93 LOC, 0 pub fn, 2 pub types)
+- `host.blood` (879 LOC, 2 pub fn, 3 pub types)
+- `idna.blood` (1205 LOC, 9 pub fn, 0 pub types)
+- `origin.blood` (201 LOC, 1 pub fn, 2 pub types)
+- `parser.blood` (2711 LOC, 0 pub fn, 0 pub types)
+- `percent.blood` (595 LOC, 15 pub fn, 12 pub types)
+- `query.blood` (412 LOC, 2 pub fn, 2 pub types)
+- `url.blood` (1167 LOC, 0 pub fn, 1 pub types)
